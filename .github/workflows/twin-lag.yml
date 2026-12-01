@@ -1,0 +1,39 @@
+name: Twin port-lag detector
+
+# bulletin-deploy #1664: list bulletin-deploy PRs merged since the last
+# sync(...) commit on main and keep the open `twin-lag` issue updated.
+# Read-only on bulletin-deploy (private: needs a read token, see GH_TOKEN).
+
+on:
+  schedule:
+    - cron: "0 7 * * *" # daily, 07:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: twin-lag
+  cancel-in-progress: false
+
+jobs:
+  twin-lag:
+    runs-on: ubuntu-latest
+    steps:
+      # fetch-depth: 0 — the detector reads the last sync(...) commit from history
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run twin-lag detector
+        env:
+          # Read access to the private paritytech/bulletin-deploy. A PAT in
+          # secrets (BULLETIN_DEPLOY_READ_TOKEN) is preferred; github.token
+          # works only if the repo is visible to it.
+          GH_TOKEN: ${{ secrets.BULLETIN_DEPLOY_READ_TOKEN || github.token }}
+        run: node .github/scripts/twin-lag.mjs

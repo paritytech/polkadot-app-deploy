@@ -28,7 +28,8 @@ const require = createRequire(import.meta.url);
 import { deploy, chunk, createCID, computeStorageCid, encodeContenthash, deriveRootSigner, encryptContent, ENCRYPT_MAGIC, ENCRYPT_SALT_LEN, ENCRYPT_NONCE_LEN, ENCRYPT_TAG_LEN, isConnectionError, InsufficientFundsError, isBenignTeardownError, NonRetryableError, EXIT_CODE_NO_RETRY, friendlyChainError, estimateUploadBytes, CHUNK_MORTALITY_PERIOD, storeChunkedContent, resolveDotnsConnectOptions, checkDeploySize, resolveReproducibleTimestamp, __assignDenseNoncesForTest, assertSubdomainOwnerMatchesSigner, __selectStorageProviderModeForTest, interpretBitswapResult, probeP2pRetrieval, computePhoneSigningSteps, makeBulletinStatusHandler, reconcileTimedOutChunk, readBoundedChunkNonce, __waitForChainLivenessForTest, resolveBulletinEndpoints, setBulletinEndpoints, setBulletinStack, bulletinSelection, formatSubdomainParentError, partitionFinalityProbe } from "../dist/deploy.js";
 import { WsEvent } from "polkadot-api/ws";
 import { subnameNestingLevels } from "../dist/subname-depth.js";
-import { validateDomainLabel, sanitizeDomainLabel, buildLabelAlternatives, stripTrailingDigits, countTrailingDigits, parseDomainName, fetchNonce, verifyNonceAdvanced, TX_TIMEOUT_MS, TX_CHAIN_TIME_BUDGET_MS, TX_WALL_CLOCK_CEILING_MS, DOTNS_TX_MAX_ATTEMPTS, classifyTxRetryDecision, dotnsRetryBackoffMs, shouldRetryTxAttempt, shouldRegateBeforeResign, VERIFY_EFFECT_CHAIN_SECONDS, CONNECTION_TIMEOUT_MS, DotNS, OPERATION_TIMEOUT_MS, ProofOfPersonhoodStatus, parseProofOfPersonhoodStatus, isCommitmentMature, isCommitmentTimingBarerevert, classifyDotnsLabel, canRegister, convertToHexString, __formatContractDryRunFailureForTest, formatDispatchError, makeRetryStatusFilter, WatcherSilentNoEventError, verifyEffectWithGrace, NONCE_ADVANCE_VERIFY_RETRIES, NONCE_ADVANCE_VERIFY_RETRY_INTERVAL_MS, classifyWatcherSilentFastFail, ReviveClientWrapper, TX_KIND_BEST_BLOCK, TX_KIND_HASH, withRetry, REVIVE_ADDRESS_ATTEMPTS, pickVerifyEndpoint, CONTENTHASH_VERIFY_ATTEMPTS, nonceContentionBackoffMs, isNonceContentionAmbiguous, reacquireNonceOnContention, DOTNS_NONCE_CONTENTION_MAX_ATTEMPTS, shouldSkipTextWrite, TX_KIND_SKIPPED, classifyRegistrability, formatUnregistrableReason, decideRegistrabilityOutcome, PHONE_APPROVAL_MS, PHONE_SILENCE_MAX_REARMS, TX_NO_PROGRESS_MS, PhoneSilenceNonRetryableError, DEFAULT_TLD } from "../dist/dotns.js";
+import { validateDomainLabel, sanitizeDomainLabel, buildLabelAlternatives, stripTrailingDigits, countTrailingDigits, parseDomainName, fetchNonce, verifyNonceAdvanced, TX_TIMEOUT_MS, TX_CHAIN_TIME_BUDGET_MS, TX_WALL_CLOCK_CEILING_MS, DOTNS_TX_MAX_ATTEMPTS, classifyTxRetryDecision, dotnsRetryBackoffMs, shouldRetryTxAttempt, shouldRegateBeforeResign, VERIFY_EFFECT_CHAIN_SECONDS, CONNECTION_TIMEOUT_MS, DotNS, OPERATION_TIMEOUT_MS, ProofOfPersonhoodStatus, parseProofOfPersonhoodStatus, isCommitmentMature, isCommitmentTimingBarerevert, classifyDotnsLabel, canRegister, convertToHexString, __formatContractDryRunFailureForTest, formatDispatchError, makeRetryStatusFilter, WatcherSilentNoEventError, verifyEffectWithGrace, NONCE_ADVANCE_VERIFY_RETRIES, NONCE_ADVANCE_VERIFY_RETRY_INTERVAL_MS, classifyWatcherSilentFastFail, ReviveClientWrapper, TX_KIND_BEST_BLOCK, TX_KIND_HASH, withRetry, REVIVE_ADDRESS_ATTEMPTS, pickVerifyEndpoint, CONTENTHASH_VERIFY_ATTEMPTS, nonceContentionBackoffMs, isNonceContentionAmbiguous, reacquireNonceOnContention, DOTNS_NONCE_CONTENTION_MAX_ATTEMPTS, shouldSkipTextWrite, TX_KIND_SKIPPED, classifyRegistrability, formatUnregistrableReason, decideRegistrabilityOutcome, PHONE_APPROVAL_MS, PHONE_SILENCE_MAX_REARMS, TX_NO_PROGRESS_MS, PhoneSilenceNonRetryableError, DEFAULT_TLD, DEFAULT_MNEMONIC } from "../dist/dotns.js";
+import { Keyring } from "@polkadot/keyring";
 import { BUILT_IN_STACK_IDS, DEFAULT_STACK_ID, describeStackOrigin, readShippedStack, resolveStackSelection, stackSelectionOf } from "../dist/stacks.js";
 import { webUrl } from "@parity/trinity-stack";
 import { captureWarning, noteWarning, withSpan, withDeploySpan, resolveRepo, isExpectedError,
@@ -6773,6 +6774,71 @@ describe("DotNS.preflight", () => {
     assert.ok(error instanceof InsufficientFundsError,
       ">> FAIL: an actual underfunded submission must throw the typed funding error");
     assert.match(error.message, /needs ≥5\.0100 PAS for setContenthash.*Top up the signer's balance/i);
+  });
+
+  // -----------------------------------------------------------------
+  // Regression tests for issue #1500: attemptTestnetTopUp's source order.
+  // //Alice (DevAlice) is a testnet-only LAST resort — tried only after
+  // Alice ROOT and //Bob are skipped or fail, and never on a mainnet env.
+  // -----------------------------------------------------------------
+
+  const transferred = [];
+  const stubTopUpInstance = ({ isTestnet, balances }) => {
+    // ensureConnected() reads exactly `connected` (src/dotns.ts:3467), and
+    // attemptTestnetTopUp reads `clientWrapper` — set both so the stub runs
+    // the real method body, not a short-circuit.
+    const d = new DotNS();
+    d.connected = true;
+    d.substrateAddress = "5Recipient";
+    d.clientWrapper = { client: {} };
+    d.isTestnet = async () => isTestnet;
+    d.readFreeBalance = async (addr) => balances.get(addr) ?? 0n;
+    d.submitTransfer = async (_signer, dest, value) => { transferred.push({ dest, value }); };
+    return d;
+  };
+  const ALICE_ROOT = new Keyring({ type: "sr25519" }).addFromUri(DEFAULT_MNEMONIC).address;
+  const BOB = new Keyring({ type: "sr25519" }).addFromUri(`${DEFAULT_MNEMONIC}//Bob`).address;
+  const DEV_ALICE = new Keyring({ type: "sr25519" }).addFromUri(`${DEFAULT_MNEMONIC}//Alice`).address;
+
+  test("top-up source order: Alice ROOT skipped when it is the recipient, //Bob tried next, DevAlice last (#1500)", async () => {
+    // Recipient IS Alice ROOT: the self-transfer guard must skip Alice,
+    // Bob is tried and succeeds — DevAlice is never reached.
+    transferred.length = 0;
+    const d = stubTopUpInstance({
+      isTestnet: true,
+      balances: new Map([[ALICE_ROOT, 1_000n * 10n ** 10n], [BOB, 100n * 10n ** 10n], [DEV_ALICE, 500n * 10n ** 10n]]),
+    });
+    const r = await d.attemptTestnetTopUp(ALICE_ROOT, 1n * 10n ** 10n);
+    assert.ok(r && r.source === "Bob",
+      `>> FAIL: #1500 source order: recipient==Alice ROOT must skip Alice and top up from Bob, got ${r ? `${r.source}/${r.transferred}` : "null"}`);
+    assert.strictEqual(transferred.length, 1);
+    assert.strictEqual(transferred[0].dest, ALICE_ROOT);
+  });
+
+  test("DevAlice is tried only after Alice ROOT and //Bob are both unusable (#1500)", async () => {
+    // Alice ROOT dry (below target+buffer) and Bob IS the recipient (self-guard):
+    // DevAlice must be the one that funds.
+    transferred.length = 0;
+    const d = stubTopUpInstance({
+      isTestnet: true,
+      balances: new Map([[ALICE_ROOT, 0n], [BOB, 1_000n * 10n ** 10n], [DEV_ALICE, 500n * 10n ** 10n]]),
+    });
+    const r = await d.attemptTestnetTopUp(BOB, 1n * 10n ** 10n);
+    assert.ok(r && r.source === "DevAlice",
+      `>> FAIL: #1500 source order: with Alice dry and Bob the recipient, DevAlice must fund, got ${r ? `${r.source}/${r.transferred}` : "null"}`);
+    assert.strictEqual(transferred[0].dest, BOB);
+  });
+
+  test("DevAlice is never tried on a mainnet env, even as last resort (#1500)", async () => {
+    transferred.length = 0;
+    const d = stubTopUpInstance({
+      isTestnet: false,
+      balances: new Map([[ALICE_ROOT, 0n], [BOB, 0n], [DEV_ALICE, 500n * 10n ** 10n]]),
+    });
+    const r = await d.attemptTestnetTopUp("5Recipient", 1n * 10n ** 10n);
+    assert.strictEqual(r, null,
+      ">> FAIL: #1500 mainnet gate: DevAlice must be absent when isTestnet() is false");
+    assert.strictEqual(transferred.length, 0, "no transfer may be attempted off-testnet");
   });
 
   test("unrelated Payment and bare-0x errors retain their original mechanism", () => {

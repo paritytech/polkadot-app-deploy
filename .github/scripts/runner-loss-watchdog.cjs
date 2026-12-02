@@ -28,7 +28,7 @@
 // Exits 1 after writing decision=file when anything could not be read.
 
 const fs = require("fs");
-const { listJobs, apiGetter, ghHeaders } = require("./classify-runner-loss.cjs");
+const { listJobs, apiGetter, fetchWithRetry, ghHeaders } = require("./classify-runner-loss.cjs");
 
 const REPORT_JOB = "Nightly E2E Report";
 const DEFER_STEP = "Defer the failure issue to the runner-loss watchdog";
@@ -61,9 +61,9 @@ function parseMarkers(logText) {
   return { dedupLabel: out.dedup_label || "", title: out.title || "" };
 }
 
-async function decide({ apiUrl, repo, runId, attempt, token, graceMs, fetchImpl = fetch, sleep, log = () => {} }) {
+async function decide({ apiUrl, repo, runId, attempt, token, graceMs, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {} }) {
   if (!attempt) throw new Error("RUN_ATTEMPT is required: the watchdog judges the attempt that triggered it");
-  const get = apiGetter({ token, fetchImpl });
+  const get = apiGetter({ token, fetchImpl, sleep });
   const jobs = await listJobs({ apiUrl, repo, runId, attempt, get });
   const d = deferralState(jobs);
   if (d.state === "not-deferred") return { decision: "none", reason: `attempt ${attempt}'s report did not defer its failure issue` };
@@ -83,7 +83,7 @@ async function decide({ apiUrl, repo, runId, attempt, token, graceMs, fetchImpl 
   }
   if (d.state !== "deferred") return { decision: "file", reason: d.why, dedupLabel: "", title: "" };
   // Only now, with an issue to file, read the label and title the defer step printed.
-  const res = await fetchImpl(`${apiUrl}/repos/${repo}/actions/jobs/${d.report.id}/logs`, { headers: ghHeaders(token) });
+  const res = await fetchWithRetry(`${apiUrl}/repos/${repo}/actions/jobs/${d.report.id}/logs`, { headers: ghHeaders(token) }, { fetchImpl, sleep });
   if (!res.ok) throw new Error(`GET report job log -> ${res.status}`);
   const markers = parseMarkers(await res.text());
   if (!markers.dedupLabel) log(`warning: no dedup label in attempt ${attempt}'s report log; the issue will carry none`);

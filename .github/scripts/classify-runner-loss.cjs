@@ -104,10 +104,32 @@ function errorLines(logText) {
 
 const ghHeaders = (token) => ({ Authorization: `bearer ${token}`, Accept: "application/vnd.github+json" });
 
+// GitHub answers a healthy endpoint with a 5xx often enough that the watchdog
+// filed two false "night not accounted" issues in two days (bulletin #1724, #1726) on
+// plain 502s. Those statuses, and a 429, are retried; anything else is the
+// answer and is returned as-is for the caller to throw on.
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const API_ATTEMPTS = 4;
+
+async function fetchWithRetry(url, init, { fetchImpl, sleep, attempts = API_ATTEMPTS }) {
+  let res;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      res = await fetchImpl(url, init);
+      if (!RETRYABLE_STATUS.has(res.status) || attempt === attempts) return res;
+    } catch (e) {
+      // A socket error is the same transient class as a 502.
+      if (attempt === attempts) throw e;
+    }
+    await sleep(250 * 2 ** (attempt - 1));
+  }
+  return res;
+}
+
 // A GET helper that throws on any non-2xx, so every read error surfaces.
-function apiGetter({ token, fetchImpl = fetch }) {
+function apiGetter({ token, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), attempts }) {
   return async (url) => {
-    const res = await fetchImpl(url, { headers: ghHeaders(token) });
+    const res = await fetchWithRetry(url, { headers: ghHeaders(token) }, { fetchImpl, sleep, attempts });
     if (!res.ok) throw new Error(`GET ${url} -> ${res.status}`);
     return res.json();
   };
@@ -158,7 +180,7 @@ async function collectJobs({ apiUrl, repo, runId, token, attempt, excludeRe, fet
   });
 }
 
-module.exports = { classifyRunnerLoss, isRunnerLossMessage, isRunnerLossJob, errorLines, collectJobs, listJobs, apiGetter, ghHeaders };
+module.exports = { classifyRunnerLoss, isRunnerLossMessage, isRunnerLossJob, errorLines, collectJobs, listJobs, apiGetter, fetchWithRetry, ghHeaders, API_ATTEMPTS };
 
 async function main() {
   const jobs = await collectJobs({

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { classifyRunnerLoss, isRunnerLossMessage, errorLines, collectJobs } = require("../.github/scripts/classify-runner-loss.cjs");
+const { classifyRunnerLoss, isRunnerLossMessage, errorLines, collectJobs, apiGetter, API_ATTEMPTS } = require("../.github/scripts/classify-runner-loss.cjs");
 
 // Real annotation texts from parity-default runner losses (bulletin #1622).
 const LOST_COMM =
@@ -168,5 +168,61 @@ describe("collectJobs: counted job set and unknown state (#1652, #1651)", () => 
     ]);
     const jobs = await collectJobs({ apiUrl: "https://x", repo: "o/r", runId: 9, attempt: 1, token: "t", fetchImpl });
     assert.equal(classifyRunnerLoss(jobs).verdict, "all-runner-loss");
+  });
+});
+
+// bulletin #1724/#1726: two "night not accounted" issues in two days, both on a plain
+// 502 from the jobs endpoint. Fail-closed is right; not retrying first is not.
+describe("apiGetter retries a transient GitHub failure", () => {
+  const noSleep = async () => {};
+
+  test("a 502 that then succeeds returns the body instead of throwing", async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return calls === 1
+        ? { ok: false, status: 502, json: async () => ({}) }
+        : { ok: true, status: 200, json: async () => ({ jobs: [] }) };
+    };
+    const get = apiGetter({ token: "t", fetchImpl, sleep: noSleep });
+    assert.deepEqual(await get("https://x/jobs"), { jobs: [] },
+      ">> FAIL: bulletin #1724: a single 502 from GitHub still fails the read, so the watchdog files a night it could have read on a retry");
+    assert.equal(calls, 2, ">> FAIL: bulletin #1724: expected exactly one retry after the 502");
+  });
+
+  test("a 404 is the answer, not a transient failure, so it is not retried", async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const get = apiGetter({ token: "t", fetchImpl, sleep: noSleep });
+    await assert.rejects(() => get("https://x/jobs"), /-> 404/);
+    assert.equal(calls, 1,
+      ">> FAIL: bulletin #1724: a 404 was retried, which delays a real error behind pointless backoff");
+  });
+
+  test("a 502 on every attempt still throws, so an unreadable night is filed", async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return { ok: false, status: 502, json: async () => ({}) };
+    };
+    const get = apiGetter({ token: "t", fetchImpl, sleep: noSleep });
+    await assert.rejects(() => get("https://x/jobs"), /-> 502/,
+      ">> FAIL: bulletin #1651: retrying must not turn a genuinely unreadable night into a silent pass");
+    assert.equal(calls, API_ATTEMPTS, `>> FAIL: bulletin #1724: expected ${API_ATTEMPTS} attempts, got ${calls}`);
+  });
+
+  test("a socket error is retried like a 502", async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("ECONNRESET");
+      return { ok: true, status: 200, json: async () => ({ jobs: [] }) };
+    };
+    const get = apiGetter({ token: "t", fetchImpl, sleep: noSleep });
+    assert.deepEqual(await get("https://x/jobs"), { jobs: [] },
+      ">> FAIL: bulletin #1724: a dropped socket is the same transient class as a 502 and must not fail the read outright");
   });
 });

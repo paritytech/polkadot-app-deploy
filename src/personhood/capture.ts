@@ -12,6 +12,9 @@ export interface CapturedExtensions {
   extensions: ExtensionValues;
 }
 
+/** The proof-carrying extension claim_pgas needs on Asset Hub (#1742). */
+export const AS_PGAS_IDENTIFIER = "AsPgas";
+
 interface CapturableTx {
   create: (creator: unknown, options: never) => Promise<Uint8Array>;
 }
@@ -23,10 +26,15 @@ interface CapturableTx {
  * withNonce would otherwise wait for finalization and make a runtime call for
  * the all-zero dummy account on every pass. Returns null if papi never reached
  * the creator.
+ *
+ * `requiredIdentifier` names the proof-carrying extension the call needs
+ * (AsPgas on Asset Hub, AsPerson on People); the captured order and version
+ * byte come from the metadata pipeline that contains it.
  */
 export const captureExtensions = async (
   tx: CapturableTx,
   options: Record<string, unknown>,
+  requiredIdentifier: string,
 ): Promise<CapturedExtensions | null> => {
   let captured: CapturedExtensions | null = null;
   const sentinel = new Error("__extension_capture_sentinel__");
@@ -34,7 +42,7 @@ export const captureExtensions = async (
     withCommonExtensions(async (payload) => {
       captured = {
         callData: hexToBytes(payload.callData),
-        extensions: await extensionValuesFromPayload(payload),
+        extensions: await extensionValuesFromPayload(payload, requiredIdentifier),
       };
       throw sentinel;
     }),

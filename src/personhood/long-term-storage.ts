@@ -463,7 +463,7 @@ export function layoutClaimExtensions(pipeline: ClaimPipeline, standard: Extensi
       );
     }
   }
-  return { order: pipeline.entries.map((entry) => entry.identifier), byIdentifier };
+  return { order: pipeline.entries.map((entry) => entry.identifier), version: pipeline.version, byIdentifier };
 }
 
 export function claimProofMessage(callBytes: Uint8Array, pipeline: ClaimPipeline, extensions: ExtensionValues): Uint8Array {
@@ -501,7 +501,7 @@ async function buildClaimExtrinsic({
   buildRingProof: BuildRingProof;
   validateProof: ValidateProof;
 }): Promise<Uint8Array> {
-  const captured = await captureExtensions(transaction, { mortality: { mortal: false } });
+  const captured = await captureExtensions(transaction, { mortality: { mortal: false } }, AUTHORIZER);
   if (!captured) throw new LongTermStorageClaimError("polkadot-api produced no transaction extensions", "Client");
   const callBytes = captured.callData;
   const extensions = layoutClaimExtensions(pipeline, captured.extensions.byIdentifier);

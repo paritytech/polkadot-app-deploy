@@ -6,7 +6,7 @@ import { createCliTestEnv, setupIsolatedHome, writeLocalStack } from "./helpers/
 // Personhood bootstrap imports (loaded after build)
 import { formatPersonhoodRemediation, formatPopShortfallReason, classifyAliasAccountRow, shortNamesClosedReason, soulboundTransferReason, reservedForOwnClaimReason } from "../dist/dotns.js";
 import { getAdapter, HIGHEST_VERIFIED_DOTNS_RELEASE } from "../dist/dotns-protocol.js";
-import { concatBytes, compactEncode, blake2_256, encodeMembers, bytesToHex, hexToBytes, indexExtensions } from "../dist/personhood/encoding.js";
+import { concatBytes, compactEncode, blake2_256, encodeMembers, bytesToHex, hexToBytes, indexExtensions, readExtensionPipelines, pickExtensionPipeline, readExtensionOrder, buildV5GeneralExtrinsic, extensionValuesFromPayload } from "../dist/personhood/encoding.js";
 import { deriveMemberEntropy } from "../dist/personhood/member-key.js";
 import { probeBootstrapState, nextBootstrapAction, runBootstrap } from "../dist/personhood/bootstrap.js";
 import { reproveAliasToAccount } from "../dist/personhood/reprove.js";
@@ -56,7 +56,8 @@ const STUCK_POOL_MESSAGE = stuckQueueMessage("Pool account 7", STUCK_ADDR, STUCK
 import { merkleizeJS, merkleizeWithStableOrder, merkleizeBackend, merkleizeJSBackend, merkleizeKuboBackend, buildOrderedCar, rebuildOrderedCarFromBytes } from "../dist/merkle.js";
 import { hasIPFS } from "../dist/deploy.js";
 import { classifyFile, classifyFileHeuristic, parseManifest, isVolatilePath, MANIFEST_VERSION, MANIFEST_PATH } from "../dist/manifest.js";
-import { Twox128 } from "@polkadot-api/substrate-bindings";
+import { Twox128, decAnyMetadata, metadata as scaleMetadata } from "@polkadot-api/substrate-bindings";
+import * as zlib from "zlib";
 import { probeChunks, _decodeStorageValue, _resetProbeSession, _bypassMetadataCheckForTest, classifyFinalityGap, probeFinalityGap, getBestBlockNumber } from "../dist/chunk-probe.js";
 import { writeEmbeddedManifestPlaceholder, finaliseEmbeddedManifest } from "../dist/manifest-embed.js";
 import { fetchPreviousManifest, readPersistentLocalManifest, writePersistentLocalManifest, getCacheDir, SIDECAR_FILENAME, normalizeBitswapBytes, fetchManifestFromChain } from "../dist/manifest-fetch.js";
@@ -17191,25 +17192,202 @@ describe("assertTxCreator (papi v2 signer at the API boundary)", () => {
 // getExtensionData uses Array.prototype.find), so the capture must agree.
 describe("indexExtensions (papi v3 payload shape)", () => {
   const ext = (id, extra) => ({ id, extra, additionalSigned: "0x" });
+  const pipeline = (order, version = 0) => ({ version, order });
 
   test("a duplicate extension id keeps the first entry, matching papi's own reader", () => {
-    const got = indexExtensions(["CheckGenesis"], [ext("CheckGenesis", "0xaa"), ext("CheckGenesis", "0xbb")]);
+    const got = indexExtensions(pipeline(["CheckGenesis"]), [ext("CheckGenesis", "0xaa"), ext("CheckGenesis", "0xbb")]);
     assert.equal(bytesToHex(got.byIdentifier.CheckGenesis.value), "0xaa",
       ">> FAIL: indexExtensions: a duplicate id kept the last entry, but papi reads the first, so the extrinsic body would not match the bytes that were signed");
   });
 
   test("an ordered extension missing from the payload throws instead of building a short extrinsic", () => {
     assert.throws(
-      () => indexExtensions(["CheckGenesis", "CheckNonce"], [ext("CheckGenesis", "0xaa")]),
+      () => indexExtensions(pipeline(["CheckGenesis", "CheckNonce"]), [ext("CheckGenesis", "0xaa")]),
       /CheckNonce/,
       ">> FAIL: indexExtensions: a missing extension was dropped silently, which assembles an extrinsic the chain will reject with no local diagnostic",
     );
   });
 
   test("the pipeline order is preserved, not the payload's array order", () => {
-    const got = indexExtensions(["CheckNonce", "CheckGenesis"], [ext("CheckGenesis", "0xaa"), ext("CheckNonce", "0xbb")]);
+    const got = indexExtensions(pipeline(["CheckNonce", "CheckGenesis"]), [ext("CheckGenesis", "0xaa"), ext("CheckNonce", "0xbb")]);
     assert.deepEqual(got.order, ["CheckNonce", "CheckGenesis"],
       ">> FAIL: indexExtensions: the payload's array order leaked into the pipeline order, which decides the byte order of the extrinsic body");
+  });
+
+  test("the pipeline's version byte is carried into the indexed values", () => {
+    const got = indexExtensions(pipeline(["CheckGenesis"], 1), [ext("CheckGenesis", "0xaa")]);
+    assert.equal(got.version, 1,
+      ">> FAIL: indexExtensions: the pipeline version was dropped, so buildV5GeneralExtrinsic would default to version 0 and the chain would decode the body against the wrong extension list");
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Regression tests for #1742: the personhood V5 General extrinsic must be
+// assembled from the extension pipeline that CONTAINS the proof-carrying
+// extension (AsPgas on Asset Hub, AsPerson on People), and the extrinsic's
+// version byte must name that same pipeline. Reading version 0's list drops
+// the proof extension from the body — the chain then sees an extrinsic with no
+// proof. These tests run against the real paseo-next-v2 People metadata
+// fixture (v0 has 11 extensions, v1 has 23 and contains AsPerson), plus a
+// synthetic Asset-Hub-shaped metadata built by splicing an AsPgas entry into
+// the v1 pipeline of the same fixture.
+// ---------------------------------------------------------------------------
+
+const PEOPLE_METADATA = zlib.gunzipSync(fs.readFileSync("test/fixtures/people-paseo-next-v2-metadata-v16.scale.gz"));
+
+// Build a synthetic Asset-Hub-shaped metadata: the People fixture's v1
+// pipeline gains an AsPgas entry (same type shape as AsPerson) at position 3,
+// right after AsPerson. v0 is left untouched, so AsPgas exists ONLY in v1 —
+// exactly the Asset Hub layout from the issue.
+function metadataWithAsPgas() {
+  const decoded = decAnyMetadata(PEOPLE_METADATA);
+  const extrinsic = decoded.metadata.value.extrinsic;
+  const asPerson = extrinsic.signedExtensions.find((e) => e.identifier === "AsPerson");
+  const asPgasIndex = extrinsic.signedExtensions.length;
+  extrinsic.signedExtensions.push({
+    identifier: "AsPgas",
+    type: asPerson.type,
+    additionalSigned: asPerson.additionalSigned,
+  });
+  const v1 = extrinsic.signedExtensionsByVersion.find(([version]) => version === 1);
+  v1[1].splice(3, 0, asPgasIndex);
+  return scaleMetadata.enc(decoded);
+}
+
+const AH_METADATA = metadataWithAsPgas();
+
+// A papi-v3-payload-shaped extension list covering every identifier of the
+// given pipeline, with a recognizable extra-bytes marker per identifier.
+function payloadExtensionsFor(pipeline, marker = (id) => `0x${Buffer.from(id).toString("hex")}`) {
+  return pipeline.order.map((id) => ({ id, extra: marker(id), additionalSigned: "0x" }));
+}
+
+describe("readExtensionPipelines / pickExtensionPipeline / readExtensionOrder (#1742)", () => {
+  test("the real People metadata publishes two pipelines; v1 contains AsPerson, v0 does not", async () => {
+    const pipelines = await readExtensionPipelines(PEOPLE_METADATA);
+    assert.deepEqual(pipelines.map((p) => p.version), [0, 1],
+      ">> FAIL: readExtensionPipelines: expected the fixture's two pipelines (v0, v1)");
+    const v0 = pipelines.find((p) => p.version === 0);
+    const v1 = pipelines.find((p) => p.version === 1);
+    assert.ok(!v0.order.includes("AsPerson"), "fixture assumption: AsPerson must NOT be in v0");
+    assert.ok(v1.order.includes("AsPerson"), "fixture assumption: AsPerson must be in v1");
+  });
+
+  test("readExtensionOrder(people, 'AsPerson') returns version 1's list, not version 0's", async () => {
+    const pipeline = await readExtensionOrder(PEOPLE_METADATA, "AsPerson");
+    assert.equal(pipeline.version, 1,
+      ">> FAIL: readExtensionOrder: returned version 0 for AsPerson, so the assembled extrinsic would carry version byte 0 and drop AsPerson from the body (#1742)");
+    assert.ok(pipeline.order.includes("AsPerson"));
+    assert.ok(!pipeline.order.includes("AsPgas"));
+  });
+
+  test("readExtensionOrder(people, 'AsPgas') throws loudly — no published pipeline contains it", async () => {
+    await assert.rejects(
+      () => readExtensionOrder(PEOPLE_METADATA, "AsPgas"),
+      /no transaction-extension pipeline contains 'AsPgas'/,
+      ">> FAIL: readExtensionOrder: a required extension missing from every pipeline must throw, not silently assemble an extrinsic without it",
+    );
+  });
+
+  test("readExtensionOrder(synthetic AH, 'AsPgas') returns version 1's list containing AsPgas", async () => {
+    const pipeline = await readExtensionOrder(AH_METADATA, "AsPgas");
+    assert.equal(pipeline.version, 1);
+    assert.ok(pipeline.order.includes("AsPgas"));
+    const v0 = (await readExtensionPipelines(AH_METADATA)).find((p) => p.version === 0);
+    assert.ok(!v0.order.includes("AsPgas"), "fixture assumption: synthetic v0 must not contain AsPgas");
+  });
+
+  test("pickExtensionPipeline throws when no pipeline contains the identifier", () => {
+    assert.throws(
+      () => pickExtensionPipeline([{ version: 0, order: ["CheckNonce"] }], "AsPgas"),
+      /no transaction-extension pipeline contains 'AsPgas'/,
+    );
+  });
+});
+
+describe("buildV5GeneralExtrinsic carries the containing pipeline's version byte (#1742)", () => {
+  const CALL = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+
+  test("AsPerson on People: version byte is 1 and the AsPerson extra bytes are in the body", async () => {
+    const pipeline = await readExtensionOrder(PEOPLE_METADATA, "AsPerson");
+    const asPersonExtra = "0x" + "ab".repeat(96); // 96-byte proof-shaped marker
+    const payload = pipeline.order.map((id) => ({
+      id,
+      extra: id === "AsPerson" ? asPersonExtra : `0x${Buffer.from(id).toString("hex")}`,
+      additionalSigned: "0x",
+    }));
+    const extensions = indexExtensions(pipeline, payload);
+    const extrinsic = buildV5GeneralExtrinsic(CALL, extensions);
+    // Wire shape: compactLen || 0x45 || extVersion || explicit... || call.
+    // Decode the compact length prefix properly (1- or 2-byte form here).
+    const prefix = (extrinsic[0] & 0b11) === 0b01 ? 2 : 1;
+    const bodyLen = prefix === 1 ? extrinsic[0] >> 2 : (((extrinsic[1] << 8) | extrinsic[0]) >> 2);
+    assert.equal(extrinsic.length, prefix + bodyLen);
+    const body = extrinsic.subarray(prefix);
+    assert.equal(body[0], 0x45, "first body byte must be 0x45 (V5 General)");
+    assert.equal(body[1], 1,
+      ">> FAIL: buildV5GeneralExtrinsic: the version byte is not 1, so the chain decodes the body against pipeline v0 and AsPerson is not where the runtime expects it (#1742)");
+    const marker = Buffer.from(asPersonExtra.slice(2), "hex");
+    assert.ok(Buffer.from(body).includes(marker),
+      ">> FAIL: buildV5GeneralExtrinsic: the AsPerson extra bytes are absent from the extrinsic body — the proof was dropped (#1742)");
+    assert.ok(Buffer.from(body.subarray(body.length - CALL.length)).equals(Buffer.from(CALL)),
+      "call bytes must be the tail of the body");
+  });
+
+  test("AsPgas on synthetic Asset Hub: version byte is 1 and the AsPgas extra bytes are in the body", async () => {
+    const pipeline = await readExtensionOrder(AH_METADATA, "AsPgas");
+    const asPgasExtra = "0x" + "cd".repeat(1595); // the 1595-byte proof size from the issue's live capture
+    const payload = pipeline.order.map((id) => ({
+      id,
+      extra: id === "AsPgas" ? asPgasExtra : `0x${Buffer.from(id).toString("hex")}`,
+      additionalSigned: "0x",
+    }));
+    const extensions = indexExtensions(pipeline, payload);
+    const extrinsic = buildV5GeneralExtrinsic(CALL, extensions);
+    // Body is > 63 bytes, so the length prefix is 2-byte compact.
+    const prefix = (extrinsic[0] & 0b11) === 0b01 ? 2 : 1;
+    const bodyLen = prefix === 1 ? extrinsic[0] >> 2 : (((extrinsic[1] << 8) | extrinsic[0]) >> 2);
+    assert.equal(extrinsic.length, prefix + bodyLen);
+    const body = extrinsic.subarray(prefix);
+    assert.equal(body[0], 0x45, "first body byte must be 0x45 (V5 General)");
+    assert.equal(body[1], 1,
+      ">> FAIL: buildV5GeneralExtrinsic: the version byte is not 1 for the AsPgas pipeline, so the chain decodes against v0 and drops the proof (#1742)");
+    const marker = Buffer.from(asPgasExtra.slice(2), "hex");
+    assert.ok(Buffer.from(body).includes(marker),
+      ">> FAIL: buildV5GeneralExtrinsic: the 1595-byte AsPgas extra is absent from the extrinsic body — the proof was dropped (#1742)");
+  });
+
+  test("an explicit version argument still overrides the pipeline default", async () => {
+    const pipeline = await readExtensionOrder(PEOPLE_METADATA, "AsPerson");
+    const extensions = indexExtensions(pipeline, payloadExtensionsFor(pipeline));
+    const extrinsic = buildV5GeneralExtrinsic(CALL, extensions, 0);
+    const prefix = (extrinsic[0] & 0b11) === 0b01 ? 2 : 1;
+    assert.equal(extrinsic[prefix + 1], 0, "explicit extensionVersion must win over extensions.version");
+  });
+});
+
+describe("extensionValuesFromPayload keys the pipeline on the required identifier (#1742)", () => {
+  test("the same metadata resolves to the AsPerson pipeline for 'AsPerson' and throws for 'AsPgas'", async () => {
+    const payload = (id) => ({
+      context: { metadata: bytesToHex(PEOPLE_METADATA) },
+      extensions: payloadExtensionsFor({ order: ["CheckNonce"] }).map(() => ({ id: "CheckNonce", extra: "0x01", additionalSigned: "0x" })),
+    });
+    // The payload's extension list must cover the whole chosen pipeline, so
+    // build it from the pipeline the function will pick.
+    const pipeline = await readExtensionOrder(PEOPLE_METADATA, "AsPerson");
+    const full = {
+      context: { metadata: bytesToHex(PEOPLE_METADATA) },
+      extensions: payloadExtensionsFor(pipeline),
+    };
+    const values = await extensionValuesFromPayload(full, "AsPerson");
+    assert.equal(values.version, 1,
+      ">> FAIL: extensionValuesFromPayload: resolved the wrong pipeline version for AsPerson (#1742)");
+    assert.ok(values.order.includes("AsPerson"));
+    await assert.rejects(
+      () => extensionValuesFromPayload(payload("AsPgas"), "AsPgas"),
+      /no transaction-extension pipeline contains 'AsPgas'/,
+    );
   });
 });
 

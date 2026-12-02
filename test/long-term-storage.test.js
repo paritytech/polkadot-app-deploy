@@ -118,11 +118,22 @@ function peopleApi({
 }
 
 function claimTransactionPayload() {
+  // The capture now reads the pipeline that contains AsResources (version 1 on
+  // paseo-next-v2), so the fake payload must carry an entry for every
+  // identifier of that pipeline — an empty list would fail the capture's
+  // missing-extension check before the claim is built.
+  const extrinsic = decAnyMetadata(PASEO_NEXT_V2_PEOPLE).metadata.value.extrinsic;
+  const [, indexes] = extrinsic.signedExtensionsByVersion.find(([version]) => version === 1);
+  const extensions = indexes.map((index, position) => ({
+    id: extrinsic.signedExtensions[index].identifier,
+    extra: `0x${(0xa0 + position).toString(16).padStart(2, "0")}`,
+    additionalSigned: "0x",
+  }));
   return {
     version: 1,
     signer: null,
     callData: bytesToHex(CALL),
-    extensions: [],
+    extensions,
     txExtVersion: null,
     context: {
       metadata: PASEO_NEXT_V2_PEOPLE_HEX,

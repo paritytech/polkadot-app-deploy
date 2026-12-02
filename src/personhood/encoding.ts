@@ -155,8 +155,8 @@ export interface ExtensionPipeline {
  * Parse the chain metadata (passed to `signer.signTx`) and return every
  * transaction-extension pipeline the runtime publishes, ordered by version.
  *
- * V14/V15 metadata carries a single flat list (reported as version 0); V16
- * carries `signedExtensionsByVersion`, one index list per pipeline version.
+ * V14/V15 metadata carries a single flat list, which `unifyMetadata` reports as
+ * version 0; V16 carries one list per pipeline version.
  */
 export const readExtensionPipelines = async (
   metadata: Uint8Array,
@@ -164,32 +164,11 @@ export const readExtensionPipelines = async (
   const { decAnyMetadata, unifyMetadata } = await import(
     "@polkadot-api/substrate-bindings"
   );
-  const decoded = decAnyMetadata(metadata);
-  const unified = unifyMetadata(decoded);
-  const raw = unified.extrinsic.signedExtensions as unknown;
-  // Normalize the three shapes `unifyMetadata` produces to
-  // Record<version, entries>: V16 publishes one list per pipeline version
-  // (as a Record, or as an array of lists indexed by version); V14/V15 carry
-  // a single flat list, which the extrinsic version byte addresses as 0.
-  let byVersion: Record<string, Array<{ identifier: string }>> | null = null;
-  if (Array.isArray(raw) && raw.length > 0 && Array.isArray(raw[0])) {
-    byVersion = Object.fromEntries(
-      raw.map((entries, version) => [String(version), entries as Array<{ identifier: string }>]),
-    );
-  } else if (Array.isArray(raw)) {
-    byVersion = { "0": raw as Array<{ identifier: string }> };
-  } else if (raw !== null && typeof raw === "object") {
-    const entries = Object.entries(raw as Record<string, unknown>).filter(
-      (entry): entry is [string, Array<{ identifier: string }>] => Array.isArray(entry[1]),
-    );
-    if (entries.length > 0) byVersion = Object.fromEntries(entries);
-  }
-  const pipelines: ExtensionPipeline[] = byVersion
-    ? Object.entries(byVersion).map(([version, entries]) => ({
-        version: Number(version),
-        order: entries.map((entry) => entry.identifier),
-      }))
-    : [];
+  const { extensionsByVersion } = unifyMetadata(decAnyMetadata(metadata)).extrinsic;
+  const pipelines: ExtensionPipeline[] = Object.entries(extensionsByVersion).map(([version, entries]) => ({
+    version: Number(version),
+    order: entries.map((entry) => entry.identifier),
+  }));
   pipelines.sort((left, right) => left.version - right.version);
   if (pipelines.length === 0 || pipelines.some((p) => p.order.length === 0)) {
     throw new Error("metadata has no signed extensions");

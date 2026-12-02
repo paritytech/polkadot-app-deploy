@@ -115,6 +115,7 @@ export function buildCliFlagsSummary(flags: Record<string, unknown>): string {
   if (typeof flags.rpc === "string" && flags.rpc) parts.push("--rpc <set>");
   if (flags.storeBlocks) parts.push("--store-blocks <set>");
   if (flags.forceStore) parts.push("--force-store");
+  if (flags.claimLongTermStorage !== undefined) parts.push("--claim-long-term-storage <set>");
   return parts.join(" ");
 }
 

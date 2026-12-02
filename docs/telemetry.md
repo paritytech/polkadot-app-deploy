@@ -29,6 +29,7 @@ A Sentry DSN is a **public project identifier, not a secret**: it only authorize
 - storage phase timing
 - DotNS phase timing
 - pool account selection
+- long-term storage claims (`--claim-long-term-storage`): the collection, the outcome of the check at the start, the number of claim transactions, the counter that got the authorization, and the wait for the authorization on Bulletin. No key, ring or entropy.
 - source metadata such as repo, branch, and CI vs local
 - tool version
 

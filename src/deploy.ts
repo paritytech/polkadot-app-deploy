@@ -46,6 +46,7 @@ import type { SignerTxCreator } from "polkadot-api/tx-creator";
 import { CarReader } from "@ipld/car/reader";
 import {
   getSlotSignerProvider,
+  pollUntilBulletinAuthorized,
   BulletinSlotAuthError,
 } from "./storage-signer.js";
 import { resolveStorageSigner } from "./deploy-actors.js";
@@ -82,6 +83,8 @@ export type DeployContent = string | Uint8Array | Uint8Array[];
 
 export { InsufficientFundsError, NonRetryableError, EXIT_CODE_NO_RETRY } from "./errors.js";
 import { NonRetryableError } from "./errors.js";
+import { personRingVrfEntropyBytes } from "./personhood/person-ring-vrf-entropy.js";
+import type { LongTermStorageClaimant, LongTermStorageClaimSettings, PersonCollection } from "./personhood/long-term-storage.js";
 import { e2eNonceSeedBarrier } from "./e2e-nonce-barrier.js";
 
 // Bulletin's signed extension returns InvalidTransaction::Payment when a storage tx
@@ -210,6 +213,83 @@ export async function openBulletinClient(config: ChainClientConfig = {}): Promis
     throw new NonRetryableError("no Bulletin chain selected: pass a stack or env to deploy(), or call setBulletinStack()");
   }
   return connectChainClient(stack, "Bulletin", endpoints, { heartbeatTimeout: WS_HEARTBEAT_TIMEOUT_MS, ...config });
+}
+
+const CLAIM_AUTHORIZATION_WAIT = { pollMs: 6_000, timeoutMs: 300_000 };
+const PERSON_COLLECTIONS: readonly PersonCollection[] = ["full", "lite"];
+
+export function longTermStorageClaimSettings(
+  options: Pick<DeployOptions, "claimLongTermStorage" | "personRingVrfEntropy" | "mnemonic" | "suri" | "signer" | "signerAddress" | "sessionSigner" | "storageSigner">,
+): LongTermStorageClaimSettings | null {
+  const collection = options.claimLongTermStorage;
+  if (collection === undefined) return null;
+  if (!PERSON_COLLECTIONS.includes(collection)) {
+    throw new NonRetryableError(
+      "--claim-long-term-storage takes full or lite: the collection of the person's ring-VRF key, full person (People) or lite person (LitePeople).",
+    );
+  }
+  if (options.storageSigner) {
+    throw new NonRetryableError(
+      "claimLongTermStorage cannot be combined with storageSigner: the Polkadot App authorizes the account of a storageSigner.",
+    );
+  }
+  if (options.suri) {
+    throw new NonRetryableError(
+      "--claim-long-term-storage cannot be combined with --suri: use --mnemonic (or MNEMONIC) for the account that signs the uploads.",
+    );
+  }
+  const injectedSigner = options.signer && options.signerAddress && !options.sessionSigner;
+  if (!options.mnemonic && !injectedSigner) {
+    throw new NonRetryableError(
+      "--claim-long-term-storage requires --mnemonic (or MNEMONIC): the claim authorizes the account that signs the uploads. " +
+        "Without it a shared pool account or the login session signs the uploads, and the flag does not claim for those accounts.",
+    );
+  }
+  if (!options.personRingVrfEntropy) {
+    throw new NonRetryableError(
+      "--claim-long-term-storage requires PERSON_RING_VRF_ENTROPY: the 32-byte entropy, in hex, of the ring-VRF key that the person registered on the People chain.",
+    );
+  }
+  return { personRingVrfEntropy: personRingVrfEntropyBytes(options.personRingVrfEntropy), collection };
+}
+
+const claimLog = (line: string) => console.log(`   ${line}`);
+
+async function longTermStorageClaimantCheck(claimant: LongTermStorageClaimant): Promise<void> {
+  const { claimantCheckOnPeopleChain, claimFailure } = await import("./personhood/long-term-storage.js");
+  console.log("   Long-term storage claim: checking the person's key on the People chain");
+  try {
+    await claimantCheckOnPeopleChain(claimant, claimLog);
+  } catch (e) {
+    throw claimFailure("Long-term storage claim check", e);
+  }
+}
+
+async function claimLongTermStorageAuthorization(claimant: LongTermStorageClaimant, client: PolkadotClient, unsafeApi: any, ss58: string) {
+  const readAuthorization = async () => {
+    const [auth, block] = await Promise.all([readAccountAuthorization(unsafeApi, ss58), client.getFinalizedBlock()]);
+    return { auth, blockNumber: block.number };
+  };
+  console.log(`   Bulletin authorization of ${ss58} is missing or expired; claiming long-term storage on the People chain`);
+  const { claimLongTermStorageOnPeopleChain, claimFailure, LongTermStorageClaimError } = await import("./personhood/long-term-storage.js");
+  try {
+    await claimLongTermStorageOnPeopleChain(claimant, ss58, claimLog);
+    console.log(`   Waiting for the Bulletin authorization of ${ss58}`);
+    const waitStart = Date.now();
+    const poll = await pollUntilBulletinAuthorized(readAuthorization, CLAIM_AUTHORIZATION_WAIT);
+    setDeployAttribute("deploy.claim.authorization_wait_ms", Date.now() - waitStart);
+    if (!poll.authorized) {
+      throw new LongTermStorageClaimError(
+        `Bulletin shows no authorization ${CLAIM_AUTHORIZATION_WAIT.timeoutMs / 1000} s after the claim; it may still arrive over XCM, run again to continue`,
+        "AuthorizationPending",
+      );
+    }
+    const { auth, blockNumber } = await readAuthorization();
+    return { auth, now: blockNumber };
+  } catch (e) {
+    client.destroy();
+    throw claimFailure(`Long-term storage claim for ${ss58}`, e);
+  }
 }
 
 // Module-level flag: flipped by getWsProvider's onStatusChanged if papi
@@ -629,7 +709,11 @@ async function getProvider({ checkQueue = true }: { checkQueue?: boolean } = {})
   }
 }
 
-async function getDirectProvider(mnemonic: string, derivationPath: string = "", { checkQueue = true }: { checkQueue?: boolean } = {}): Promise<ProviderResult> {
+async function getDirectProvider(
+  mnemonic: string,
+  derivationPath: string = "",
+  { checkQueue = true, longTermStorageClaim = null }: { checkQueue?: boolean; longTermStorageClaim?: LongTermStorageClaimant | null } = {},
+): Promise<ProviderResult> {
   const { client, unsafeApi } = await connectBulletinClient();
   const { signer, ss58 } = deriveRootSigner(mnemonic, derivationPath);
 
@@ -655,7 +739,9 @@ async function getDirectProvider(mnemonic: string, derivationPath: string = "", 
     ));
   }
   let now = currentBlock.number;
-  if (!isAuthorizationSufficient(auth, now)) {
+  if (!isAuthorizationSufficient(auth, now) && longTermStorageClaim) {
+    ({ auth, now } = await claimLongTermStorageAuthorization(longTermStorageClaim, client, unsafeApi, ss58));
+  } else if (!isAuthorizationSufficient(auth, now)) {
     try {
       await ensureAuthorized(unsafeApi, ss58, "direct signer", bulletinAuthorizationOptions());
       [auth, currentBlock] = await Promise.all([
@@ -675,7 +761,7 @@ async function getDirectProvider(mnemonic: string, derivationPath: string = "", 
   return { client, unsafeApi, signer, ss58 };
 }
 
-async function getSignerProvider(signer: SignerTxCreator, ss58: string): Promise<ProviderResult> {
+async function getSignerProvider(signer: SignerTxCreator, ss58: string, longTermStorageClaim: LongTermStorageClaimant | null = null): Promise<ProviderResult> {
   const { client, unsafeApi } = await connectBulletinClient();
 
   console.log(`   Using external signer: ${ss58}`);
@@ -685,7 +771,9 @@ async function getSignerProvider(signer: SignerTxCreator, ss58: string): Promise
     client.getFinalizedBlock(),
   ]);
   let now = currentBlock.number;
-  if (!isAuthorizationSufficient(auth, now)) {
+  if (!isAuthorizationSufficient(auth, now) && longTermStorageClaim) {
+    ({ auth, now } = await claimLongTermStorageAuthorization(longTermStorageClaim, client, unsafeApi, ss58));
+  } else if (!isAuthorizationSufficient(auth, now)) {
     try {
       await ensureAuthorized(unsafeApi, ss58, "external signer", bulletinAuthorizationOptions());
       [auth, currentBlock] = await Promise.all([
@@ -980,7 +1068,7 @@ function firstCallChecksQueue(make: (checkQueue: boolean) => Promise<ProviderRes
   };
 }
 
-export function selectStorageReconnect(options: DeployOptions): () => Promise<ProviderResult> {
+export function selectStorageReconnect(options: DeployOptions, longTermStorageClaim: LongTermStorageClaimant | null = null): () => Promise<ProviderResult> {
   // Delegate the mode decision to the pure, unit-tested selector (bulletin #1452) so this
   // function and __selectStorageProviderModeForTest can never disagree about which branch runs.
   const mode = __selectStorageProviderModeForTest(options);
@@ -1025,9 +1113,9 @@ export function selectStorageReconnect(options: DeployOptions): () => Promise<Pr
   // phone-backed session signer with no slot (mode "pool" — bulletin #1452) falls
   // through below.
   if (mode === "signer")
-    return () => getSignerProvider(options.signer!, options.signerAddress!);
+    return () => getSignerProvider(options.signer!, options.signerAddress!, longTermStorageClaim);
   if (mode === "direct")
-    return firstCallChecksQueue((checkQueue) => getDirectProvider(options.mnemonic!, options.derivationPath, { checkQueue }));
+    return firstCallChecksQueue((checkQueue) => getDirectProvider(options.mnemonic!, options.derivationPath, { checkQueue, longTermStorageClaim }));
   return pool;
 }
 
@@ -3308,6 +3396,8 @@ export interface DeployOptions {
   storageSignerAddress?: string;
   /** Secret URI for dev signers (e.g. "//Alice" or a BIP-39 mnemonic). Passed to resolveSigner. */
   suri?: string;
+  claimLongTermStorage?: PersonCollection;
+  personRingVrfEntropy?: string;
   /** When signed in, deploy with a local worker signer and transfer the finished
    *  name to the signed-in account (zero mobile signatures). Default true.
    *  CLI: --no-transfer-to-signedin-user sets this false. */
@@ -3740,6 +3830,7 @@ export async function deploy(content: DeployContent, domainName: string | null =
   assertTxCreator(options.storageSigner, "DeployOptions.storageSigner");
   const flagConflict = deployFlagConflict(options, process.env.IPFS_CID);
   if (flagConflict) throw new NonRetryableError(flagConflict);
+  const claimSettings = longTermStorageClaimSettings(options);
   // Product-name deploys resolve to an injected signer up front: the product
   // account derived from the mnemonic per RFC-0022 signs storage and DotNS
   // alike, so the deployed name is owned by the very account a host hands the
@@ -3750,6 +3841,7 @@ export async function deploy(content: DeployContent, domainName: string | null =
   // Resolve the target stack: options.stack (a link, URL or file), else the built-in stack
   // options.env, refreshed from its published descriptor.
   const stack = await loadStack({ env: options.env, stack: options.stack });
+  const longTermStorageClaim = claimSettings && { ...claimSettings, stack };
   const envNetwork = stack.network;
   // connect() fails when a registry with tldNode() disagrees with this TLD.
   const envTld = stack.tld;
@@ -3984,11 +4076,12 @@ export async function deploy(content: DeployContent, domainName: string | null =
     if (process.env.CI) console.log(`   Runner: ${resolveRunner()} (${resolveRunnerType()})`);
     if (options.password) console.log(`   Encrypted: yes`);
 
+    if (longTermStorageClaim) await longTermStorageClaimantCheck(longTermStorageClaim);
     let provider: ProviderResult | undefined;
     // Every Bulletin client this deploy opens, so the finally below can close the
     // ones a mid-upload reconnect handed to storeDirectoryV2 (#1672).
     const openedClients: any[] = [];
-    const openStorageProvider = selectStorageReconnect(options);
+    const openStorageProvider = selectStorageReconnect(options, longTermStorageClaim);
     const reconnect = async (): Promise<ProviderResult> => {
       const p = await openStorageProvider();
       openedClients.push(p.client);

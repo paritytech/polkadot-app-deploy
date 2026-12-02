@@ -57,6 +57,7 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === "--store-blocks") { flags.storeBlocks = args[i + 1]?.startsWith("--") ? "" : args[++i] ?? ""; }
   else if (args[i] === "--force-store") { flags.forceStore = true; }
   else if (args[i] === "--suri") { flags.suri = args[++i]; }
+  else if (args[i] === "--claim-long-term-storage") { flags.claimLongTermStorage = args[i + 1]?.startsWith("--") ? "" : args[++i] ?? ""; }
   else if (args[i] === "--no-transfer-to-signedin-user") { flags.noTransferToSignedinUser = true; }
   else if (args[i] === "--to") { flags.to = args[++i]; }
   else if (args[i] === "--version" || args[i] === "-V") { flags.version = true; }
@@ -236,6 +237,21 @@ Options:
   --mnemonic "..."         DotNS owner mnemonic (or set MNEMONIC env var)
   --derivation-path "..."  Optional Substrate-style path applied to --mnemonic (e.g. //deploy/3)
   --product-name "..."     Deploy as this product's host-derived account (RFC-0022, index 0), so the name is owned by the account the product signs with at runtime
+  --claim-long-term-storage <full|lite>
+                           When the storage account has no unexpired Bulletin
+                           authorization, claim a long-term storage slot on the
+                           People chain as a registered person, then wait for
+                           the authorization on Bulletin. The value is the
+                           collection of the person's key: full (People) or
+                           lite (LitePeople). Requires the
+                           PERSON_RING_VRF_ENTROPY env var: the 32-byte entropy,
+                           in hex, of the ring-VRF key that the person
+                           registered on the People chain. Also requires
+                           --mnemonic (or MNEMONIC): the claim authorizes the
+                           account that signs the uploads, and the run does not
+                           use a pool account or testnet auto-authorization.
+                           Every run checks the key on the People chain before
+                           it uploads.
   --no-transfer-to-signedin-user
                            When signed in, sign every DotNS tx with your mobile
                            session (today's behavior) instead of the default:
@@ -512,6 +528,8 @@ try {
     derivationPath: flags.derivationPath,
     productName: flags.productName,
     suri: flags.suri,
+    claimLongTermStorage: flags.claimLongTermStorage,
+    personRingVrfEntropy: process.env.PERSON_RING_VRF_ENTROPY,
     manifestPending: manifestWillPublish,
     rpc: flags.rpc,
     env: stackSelection.env,
@@ -640,6 +658,8 @@ try {
           // other signer shape, which publishManifest resolves from the options above.
           storageSigner: result.storageSigner,
           storageSignerAddress: result.storageSignerAddress,
+          claimLongTermStorage: flags.claimLongTermStorage,
+          personRingVrfEntropy: process.env.PERSON_RING_VRF_ENTROPY,
         });
         // #1164: deploy() deferred the real completion banner (manifestPending
         // was set above) — print it now that the manifest phase actually

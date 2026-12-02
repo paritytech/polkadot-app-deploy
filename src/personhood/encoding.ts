@@ -52,15 +52,16 @@ export const blake2_256 = (data: Uint8Array): Uint8Array =>
 /**
  * Build the bytes the runtime hashes for `AsPersonalIdentityWithProof`.
  *
- * msg = blake2_256( encode((0u8, &call), &rest_ext, &rest_ext.implicit()) )
+ * msg = blake2_256( encode((ext_version, &call), &rest_ext, &rest_ext.implicit()) )
  *
- * The leading `0u8` is the extension-version byte that prefixes V5 General
- * transactions (always `0` for the current extension scheme).
+ * The leading byte is the extension-version byte that prefixes V5 General
+ * transactions: the version of the extension pipeline the transaction uses.
  */
 export const buildImplicationMessage = (
   callBytes: Uint8Array,
   extensions: ExtensionValues,
   excludeIdentifiers: string | Set<string>,
+  extensionVersion = 0,
 ): Uint8Array => {
   const exclude =
     typeof excludeIdentifiers === "string"
@@ -76,7 +77,7 @@ export const buildImplicationMessage = (
     restImplicit.push(ext.additionalSigned);
   }
   const implication = concatBytes(
-    new Uint8Array([0]),
+    new Uint8Array([extensionVersion]),
     callBytes,
     ...restExplicit,
     ...restImplicit,
@@ -87,13 +88,14 @@ export const buildImplicationMessage = (
 /**
  * Build the V5 General extrinsic wire bytes:
  *
- *   compactLen( 0x45 || 0x00 (ext_version) || concat(all_explicit) || callBytes )
+ *   compactLen( 0x45 || ext_version || concat(all_explicit) || callBytes )
  *
  * `0x45` = version 5 + type General (`5 + (1 << 6)`).
  */
 export const buildV5GeneralExtrinsic = (
   callBytes: Uint8Array,
   extensions: ExtensionValues,
+  extensionVersion = 0,
 ): Uint8Array => {
   const explicit = extensions.order.map((id) => {
     const ext = extensions.byIdentifier[id];
@@ -102,7 +104,7 @@ export const buildV5GeneralExtrinsic = (
   });
   const body = concatBytes(
     new Uint8Array([0x45]),
-    new Uint8Array([0x00]),
+    new Uint8Array([extensionVersion]),
     ...explicit,
     callBytes,
   );

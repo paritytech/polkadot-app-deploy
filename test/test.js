@@ -13232,7 +13232,7 @@ describe("workflow safety nets (PR #198 follow-up — runaway-job guard)", () =>
     assert.match(job, /^ {4}runs-on:\s*ubuntu-latest$/m,
       "nightly-pr-coverage runs on ubuntu-latest");
     // 17 matrix legs covering 15 distinct scenario names (s1 and s-inc each appear twice).
-    for (const sc of ["s1", "s3", "s7", "s8", "s-inc", "s-inc-roundtrip", "s-inc-portability", "s-inc-asset-rotation", "s-content-only", "s-manifest-env", "s-product-manifest", "s-manifest-pvm", "s-transfer", "s-transfer-subname"]) {
+    for (const sc of ["s1", "s3", "s7", "s8", "s-inc", "s-inc-roundtrip", "s-inc-portability", "s-inc-asset-rotation", "s-content-only", "s-manifest-env", "s-product-manifest", "s-manifest-pvm", "s-transfer", "s-transfer-subname", "s-claim-check", "s-claim"]) {
       assert.match(job, new RegExp(`scenario:\\s*${sc.replace(/-/g, "-")}\\b`),
         `nightly-pr-coverage matrix must include scenario ${sc}`);
     }
@@ -13296,6 +13296,11 @@ describe("workflow safety nets (PR #198 follow-up — runaway-job guard)", () =>
       /scenario:\s*s-store-blocks,\s*signer:\s*pool,\s*merkle:\s*js,\s*poolIndex:\s*14\s*}/,
       ">> FAIL: nightly-pr-coverage: matrix must wire scenario s-store-blocks to signer pool, merkle js, poolIndex 14: --store-blocks and --force-store depend on the pallet, so only a run against the chain shows a runtime change, and an own account keeps its nonces apart from the concurrent legs",
     );
+
+    assert.match(job, /scenario:\s*s-claim-check,\s*signer:\s*direct,\s*merkle:\s*js\s*}/,
+      ">> FAIL: nightly-pr-coverage: s-claim-check must sign with the direct dev signer: --claim-long-term-storage stops without an own signer, and the leg writes nothing, so it needs no pinned pool account");
+    assert.match(job, /scenario:\s*s-claim,\s*signer:\s*direct,\s*merkle:\s*js\s*}/,
+      ">> FAIL: nightly-pr-coverage: s-claim stores with a new account in every run, so it needs no pinned pool account");
 
     // Each new leg's poolIndex must be unique within the whole matrix (#863
     // per-leg nonce isolation) — a collision would reintroduce Alice

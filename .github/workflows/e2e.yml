@@ -1191,6 +1191,12 @@ jobs:
           # anywhere before this leg.
           - { scenario: s-transfer-subname,       signer: pool,   merkle: js,   poolIndex: 11 }
           - { scenario: s-store-blocks,           signer: pool,   merkle: js,   poolIndex: 14 }
+          # No poolIndex: --claim-long-term-storage stops in its People chain check
+          # before any chain write, with a key that no person registered.
+          - { scenario: s-claim-check,            signer: direct, merkle: js }
+          # No poolIndex: the E2E dev person claims long-term storage for a new
+          # account in every run, and that account stores one chunk and its root.
+          - { scenario: s-claim,                  signer: direct, merkle: js }
     steps:
       # BULLETIN_DEPLOY_REF is only ever github.sha (schedule / unpinned
       # dispatch) or empty (release / pinned dispatch — see build-nightly's

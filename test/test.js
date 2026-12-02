@@ -20319,12 +20319,13 @@ function buildClaimPgasApis({
   ],
   ringRoots = [{ revision: 5, root: new Uint8Array(32) }],
   nowMs = 1_716_000_000_000n,
+  create = async () => new Uint8Array([0x01, 0x02, 0x03]),
 } = {}) {
-  // Minimal mock tx. No claimPgas unit test reaches the extension capture, which
-  // needs the real enhancer chain and SCALE metadata; the E2E on Alice covers it.
+  // Minimal mock tx. Unless a test passes `create`, no claimPgas unit test reaches
+  // the extension capture, which needs the real enhancer chain and SCALE metadata.
   const mockTx = {
     getEncodedData: async () => new Uint8Array([0x01, 0x02, 0x03]),
-    create: async () => new Uint8Array([0x01, 0x02, 0x03]),
+    create,
   };
 
   const ahUnsafeApi = {
@@ -20394,6 +20395,24 @@ describe("claimPgas (mock APIs)", () => {
   const buildRingProof = async () => ({
     proof: new Uint8Array(785),
     alias: new Uint8Array(32),
+  });
+
+  test("capture supplies the pipeline extensions papi cannot build itself (#1838)", async () => {
+    // The real enhancer chain over a payload that carries no extensions, as papi
+    // hands it: VerifyMultiSignature is in the Asset Hub pipeline and papi cannot
+    // encode it without a value, so capture pass 1 would throw before the proof.
+    const payload = {
+      version: 1, signer: null, callData: "0x0102", extensions: [], txExtVersion: null,
+      context: { metadata: bytesToHex(AH_METADATA), token: null, bestBlockHeight: 0, bestBlockHash: `0x${"00".repeat(32)}`, genesisHash: `0x${"00".repeat(32)}` },
+    };
+    const { ahUnsafeApi, peopleUnsafeApi, ahClient } = buildClaimPgasApis({
+      create: async (creator, options) => creator(payload, options, {}, false),
+    });
+    await assert.rejects(
+      claimPgas({ peopleUnsafeApi, ahUnsafeApi, ahClient, target: MOCK_ALICE, memberKey: MOCK_MEMBER_KEY, buildRingProof: async () => ({ proof: new Uint8Array(1), alias: new Uint8Array(32) }) }),
+      (err) => /ring proof must be/.test(err.message),
+      ">> FAIL: claim-pgas: capture pass 1 did not reach the ring proof, so an extension of the pipeline is missing from what papi and the options supply",
+    );
   });
 
   test("throws PgasAssetNotCreated when PGAS asset does not exist", async () => {

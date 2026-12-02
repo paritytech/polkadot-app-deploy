@@ -70,6 +70,7 @@ function peopleApi({
   transactions = [],
   owners = { 51: [PEOPLE_IDENTIFIER], 62: [LITE_PEOPLE_IDENTIFIER] },
   contexts = PASEO_CONTEXTS_1481,
+  papiExtensions = "all",
 } = {}) {
   return {
     constants: { Resources: { LongTermStoragePeriodDuration: async () => 1_209_600 } },
@@ -110,21 +111,23 @@ function peopleApi({
       Resources: {
         claim_long_term_storage: (args) => {
           transactions.push(args);
-          return { create: async (creator, options) => creator(claimTransactionPayload(), options, {}, false) };
+          return { create: async (creator, options) => creator(claimTransactionPayload(papiExtensions), options, {}, false) };
         },
       },
     },
   };
 }
 
-function claimTransactionPayload() {
+function claimTransactionPayload(papiExtensions = "all") {
   // The capture now reads the pipeline that contains AsResources (version 1 on
   // paseo-next-v2), so the fake payload must carry an entry for every
   // identifier of that pipeline — an empty list would fail the capture's
   // missing-extension check before the claim is built.
   const extrinsic = decAnyMetadata(PASEO_NEXT_V2_PEOPLE).metadata.value.extrinsic;
   const [, indexes] = extrinsic.signedExtensionsByVersion.find(([version]) => version === 1);
-  const extensions = indexes.map((index, position) => ({
+  // "none": the payload papi hands the creator, where the enhancers produce
+  // each extension they can and leave the rest out.
+  const extensions = papiExtensions === "none" ? [] : indexes.map((index, position) => ({
     id: extrinsic.signedExtensions[index].identifier,
     extra: `0x${(0xa0 + position).toString(16).padStart(2, "0")}`,
     additionalSigned: "0x",
@@ -790,6 +793,17 @@ describe("long-term storage claim: submission", () => {
     assert.ok(bytesToHex(extrinsic).endsWith(bytesToHex(CALL).slice(2)), ">> FAIL: extrinsic: the call comes last");
     assert.ok(lines.some((line) => /ring 53/.test(line)));
     assert.ok(lines.some((line) => /matches Resources\.notification_context_for and Resources\.stmt_store_slot_context_for/.test(line)));
+  });
+
+  test("the claim supplies the pipeline extensions papi cannot build itself (#1838)", async () => {
+    const submitted = [];
+    const api = peopleApi({ positions: INCLUDED, papiExtensions: "none" });
+    const result = await claimWith(claimClient(api, ["LongTermStorageClaimed"], submitted));
+    assert.equal(result.counter, 0,
+      ">> FAIL: capture: VerifyMultiSignature is in the AsResources pipeline and papi cannot encode it without a value, so the claim must pass one");
+    const body = submitted[0].slice(2);
+    assert.equal(body[1], 1, ">> FAIL: extrinsic: the extension version must be the AsResources pipeline");
+    assert.equal(body[2], 0x00, ">> FAIL: extrinsic: VerifyMultiSignature must be Disabled");
   });
 
   test("a context derivation that differs from the runtime stops the claim before any proof", async () => {

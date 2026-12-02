@@ -14,7 +14,7 @@ import {
   hexToBytes,
   toHex,
 } from "./encoding.js";
-import { AS_PGAS_IDENTIFIER, captureExtensions, type CapturedExtensions } from "./capture.js";
+import { AS_PGAS_IDENTIFIER, captureExtensions, NEUTRAL_CUSTOM_EXTENSIONS, type CapturedExtensions } from "./capture.js";
 import {
   PEOPLE_MEMBER_IDENTIFIER_HEX,
   PGAS_ASSET_ID,
@@ -495,6 +495,7 @@ const capturePass = async (
       {
         mortality: { mortal: false },
         customSignedExtensions: {
+          ...NEUTRAL_CUSTOM_EXTENSIONS,
           [AS_PGAS_IDENTIFIER]: {
             value: asPgasValue,
             additionalSigned: new Uint8Array(),

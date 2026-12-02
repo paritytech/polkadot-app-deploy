@@ -1,6 +1,7 @@
 // Capture the signed-extension bytes papi computes for a tx, without signing it.
 
 import { withCommonExtensions, withNonce } from "@polkadot-api/signers-common";
+import { Enum } from "polkadot-api";
 import {
   extensionValuesFromPayload,
   hexToBytes,
@@ -14,6 +15,20 @@ export interface CapturedExtensions {
 
 /** The proof-carrying extension claim_pgas needs on Asset Hub (#1742). */
 export const AS_PGAS_IDENTIFIER = "AsPgas";
+
+/**
+ * Neutral values for pipeline extensions papi cannot encode without one
+ * (VerifyMultiSignature) or that only exist to be switched off. The capture
+ * passes them as customSignedExtensions, so indexExtensions stays strict.
+ */
+export const NEUTRAL_EXTENSION_VALUES: Record<string, unknown> = {
+  VerifyMultiSignature: Enum("Disabled"),
+  RestrictOrigins: false,
+};
+
+export const NEUTRAL_CUSTOM_EXTENSIONS = Object.fromEntries(
+  Object.entries(NEUTRAL_EXTENSION_VALUES).map(([id, value]) => [id, { value }]),
+);
 
 interface CapturableTx {
   create: (creator: unknown, options: never) => Promise<Uint8Array>;

@@ -15,7 +15,7 @@ import {
   type ExtensionValues,
 } from "./encoding.js";
 import { PROOF_BYTES } from "./constants.js";
-import { captureExtensions } from "./capture.js";
+import { captureExtensions, NEUTRAL_CUSTOM_EXTENSIONS, NEUTRAL_EXTENSION_VALUES } from "./capture.js";
 import { NonRetryableError } from "../errors.js";
 import { formatDispatchError } from "../dotns.js";
 import { withTimeout } from "../pool.js";
@@ -44,10 +44,6 @@ const CLAIM_RESULT_TIMEOUT_MS = 180_000;
 const UNCONFIRMED_CLAIM_ADVICE = "it may still be included, run again to continue";
 const ALIAS_WAIT = { timeoutMs: 30_000, pollMs: 3_000 };
 const CLAIMANT_CHECK_TIMEOUT_MS = 30_000;
-const NEUTRAL_EXTENSION_VALUES: Record<string, unknown> = {
-  VerifyMultiSignature: Enum("Disabled"),
-  RestrictOrigins: false,
-};
 
 type MembershipCollection = "People" | "LitePeople";
 
@@ -501,7 +497,11 @@ async function buildClaimExtrinsic({
   buildRingProof: BuildRingProof;
   validateProof: ValidateProof;
 }): Promise<Uint8Array> {
-  const captured = await captureExtensions(transaction, { mortality: { mortal: false } }, AUTHORIZER);
+  const captured = await captureExtensions(
+    transaction,
+    { mortality: { mortal: false }, customSignedExtensions: NEUTRAL_CUSTOM_EXTENSIONS },
+    AUTHORIZER,
+  );
   if (!captured) throw new LongTermStorageClaimError("polkadot-api produced no transaction extensions", "Client");
   const callBytes = captured.callData;
   const extensions = layoutClaimExtensions(pipeline, captured.extensions.byIdentifier);

@@ -239,7 +239,7 @@ export interface DotnsPreflightResult {
   /** Threshold the signer must clear; depends on plannedAction. */
   feeFloor?: bigint;
   /** Set when an auto-top-up was attempted on testnet; describes the source and amount. */
-  toppedUp?: { source: "Alice" | "Bob"; transferred: bigint };
+  toppedUp?: { source: "Alice" | "Bob" | "DevAlice"; transferred: bigint };
 }
 
 // Asset Hub Paseo (and Polkadot Asset Hub) PAS uses 10 decimals. All thresholds
@@ -3522,7 +3522,7 @@ export class DotNS {
     targetBalance: bigint,
     operation: string,
     isTestnet: boolean,
-  ): Promise<{ effectiveBalance: bigint; toppedUp?: { source: "Alice" | "Bob"; transferred: bigint } }> {
+  ): Promise<{ effectiveBalance: bigint; toppedUp?: { source: "Alice" | "Bob" | "DevAlice"; transferred: bigint } }> {
     if (freeBalance >= requiredBalance) return { effectiveBalance: freeBalance };
     setDeployAttribute("deploy.dotns.signer_below_floor", "true");
     if (!isTestnet) return { effectiveBalance: freeBalance };
@@ -3569,22 +3569,30 @@ export class DotNS {
   }
 
   // Testnet-only: try to top the deploy signer up from the well-known dev
-  // phrase's Alice (root) or Bob (//Bob) account. Each candidate is read,
-  // skipped if it can't spare the transfer, and otherwise used to send
-  // `targetAmount` to `recipientSs58`. Returns the source label + amount on
-  // success, or null if neither candidate had the funds. The dev phrase is
-  // hardcoded on purpose — this only fires on testnet (gated by caller) and
-  // runs against accounts every Substrate-Polkadot tester can fund.
-  async attemptTestnetTopUp(recipientSs58: string, targetAmount: bigint): Promise<{ source: "Alice" | "Bob"; transferred: bigint } | null> {
+  // phrase's Alice (root) or Bob (//Bob) account, with //Alice as a
+  // last-resort backup (#1500: Alice ROOT is itself the default DotNS signer
+  // on pool legs, so the self-transfer guard below makes her unfundable by
+  // herself). Each candidate is read, skipped if it can't spare the transfer,
+  // and otherwise used to send `targetAmount` to `recipientSs58`. Returns the
+  // source label + amount on success, or null if no candidate had the funds.
+  // The dev phrase is hardcoded on purpose — this only fires on testnet
+  // (gated by caller AND re-checked here for //Alice) and runs against
+  // accounts every Substrate-Polkadot tester can fund.
+  async attemptTestnetTopUp(recipientSs58: string, targetAmount: bigint): Promise<{ source: "Alice" | "Bob" | "DevAlice"; transferred: bigint } | null> {
     this.ensureConnected();
     if (!this.clientWrapper) throw new Error("attemptTestnetTopUp: polkadot-api client not available");
     await cryptoWaitReady();
     const keyring = new Keyring({ type: "sr25519" });
-    const sources: Array<{ label: "Alice" | "Bob"; uri: string }> = [
+    const sources: Array<{ label: "Alice" | "Bob" | "DevAlice"; uri: string; testnetOnly?: boolean }> = [
       { label: "Alice", uri: DEFAULT_MNEMONIC },
       { label: "Bob", uri: `${DEFAULT_MNEMONIC}//Bob` },
+      // #1500: //Alice (the Bulletin admin deriv) is only a
+      // testnet backup, tried LAST, and never on a mainnet path.
+      { label: "DevAlice", uri: `${DEFAULT_MNEMONIC}//Alice`, testnetOnly: true },
     ];
+    const onTestnet = await this.isTestnet();
     for (const src of sources) {
+      if (src.testnetOnly && !onTestnet) continue;
       const account = keyring.addFromUri(src.uri);
       // Self-transfer guard: when the user is already deploying as Alice
       // (root), Alice can't fund herself; fall through to Bob.

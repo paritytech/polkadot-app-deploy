@@ -158,7 +158,7 @@ const APP_V2_MANIFEST = {
   appVersion: [0, 1, 7],
   runtime: {
     kind: "polkavm",
-    abiVersion: 2,
+    abiVersion: 1,
     entrypoint: "app.polkavm",
   },
   capabilities: {
@@ -231,20 +231,65 @@ describe("validateExecutableManifest — App v2", () => {
     assert.ok(entrypointResult.errors.some((error) => error.includes("entrypoint")));
   });
 
-  test("accepts runtime ABI 1 and 2, rejects other values", () => {
-    const abi1 = structuredClone(APP_V2_MANIFEST);
-    abi1.runtime.abiVersion = 1;
-    assert.equal(validateExecutableManifest(abi1).ok, true);
+  test("abiVersion: shape is an error, an unknown positive integer is a warning (#1403)", () => {
+    const fields = [
+      ["runtime.abiVersion", (m, v) => (m.runtime.abiVersion = v)],
+      [
+        "capabilities.graphics.abiVersion",
+        (m, v) => (m.capabilities.graphics.abiVersion = v),
+      ],
+      [
+        "capabilities.deviceInput.abiVersion",
+        (m, v) => (m.capabilities.deviceInput = { abiVersion: v, requiredFeatures: [] }),
+      ],
+      [
+        "capabilities.audio.abiVersion",
+        (m, v) => (m.capabilities.audio = { abiVersion: v, requiredFeatures: [] }),
+      ],
+    ];
+    for (const [field, set] of fields) {
+      const ok1 = structuredClone(APP_V2_MANIFEST);
+      set(ok1, 1);
+      const r1 = validateExecutableManifest(ok1);
+      assert.equal(r1.ok, true, field);
+      assert.equal(r1.warnings, undefined, field);
 
-    const abi3 = structuredClone(APP_V2_MANIFEST);
-    abi3.runtime.abiVersion = 3;
-    const result = validateExecutableManifest(abi3);
-    assert.equal(result.ok, false);
-    assert.ok(
-      result.errors.some((error) =>
-        error.includes("runtime.abiVersion must be 1 or 2"),
-      ),
-    );
+      for (const v of [2, 3]) {
+        const m = structuredClone(APP_V2_MANIFEST);
+        set(m, v);
+        const r = validateExecutableManifest(m);
+        assert.equal(r.ok, true, `${field}=${v}`);
+        assert.equal(r.warnings.length, 1, `${field}=${v}`);
+        assert.ok(r.warnings[0].includes(field), r.warnings[0]);
+        assert.ok(r.warnings[0].includes(`is ${v}`), r.warnings[0]);
+        assert.ok(r.warnings[0].includes("accepts 1"), r.warnings[0]);
+        assert.ok(r.warnings[0].includes("may refuse it at launch"), r.warnings[0]);
+        if (field === "runtime.abiVersion") assert.ok(r.warnings[0].includes("ADR 0001"));
+      }
+
+      for (const v of [0, 1.5, "1", -1, undefined, null]) {
+        const m = structuredClone(APP_V2_MANIFEST);
+        set(m, v);
+        const r = validateExecutableManifest(m);
+        assert.equal(r.ok, false, `${field}=${JSON.stringify(v)}`);
+        assert.ok(
+          r.errors.some((e) => e.includes(field) && e.includes("positive integer")),
+          `${field}=${JSON.stringify(v)}: ${r.errors}`,
+        );
+      }
+    }
+  });
+
+  test("an abiVersion warning rides through validateProductConfig without failing it (#1403)", () => {
+    const manifest = structuredClone(APP_V2_MANIFEST);
+    manifest.runtime.abiVersion = 2;
+    const config = structuredClone(VALID_CONFIG);
+    const app = config.executables.find((e) => e.kind === "app");
+    delete app.appVersion;
+    app.manifest = manifest;
+    const result = validateProductConfig(config);
+    assert.equal(result.ok, true, JSON.stringify(result.errors));
+    assert.ok(result.warnings.some((w) => w.includes("runtime.abiVersion")));
   });
 
   test("accepts storage-buffer requirements within the raster profile ceilings", () => {
@@ -1222,6 +1267,26 @@ describe("loadProductConfig — auto-discovery", () => {
     );
     const { config } = await loadProductConfig({ cwd: dir });
     assert.equal(config.domain, "demoapp.dot");
+  });
+
+  test("prints abiVersion warnings without throwing (#1403)", async (t) => {
+    const dir = await tmpDir(t, "product-config-abi-warn-");
+    const manifest = structuredClone(APP_V2_MANIFEST);
+    manifest.runtime.abiVersion = 2;
+    const config = structuredClone(VALID_CONFIG);
+    const app = config.executables.find((e) => e.kind === "app");
+    delete app.appVersion;
+    app.manifest = manifest;
+    await fs.writeFile(
+      path.join(dir, "polkadot-app-deploy.config.mjs"),
+      `export default ${JSON.stringify(config, null, 2)};\n`,
+    );
+    const warned = [];
+    t.mock.method(console, "warn", (msg) => warned.push(String(msg)));
+    const loaded = await loadProductConfig({ cwd: dir });
+    assert.equal(loaded.config.domain, "demoapp.dot");
+    assert.equal(warned.length, 1);
+    assert.ok(warned[0].includes("runtime.abiVersion"));
   });
 
   test("throws NonRetryableError when no config is present", async (t) => {

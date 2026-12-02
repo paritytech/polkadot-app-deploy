@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mutateFixture, makeMultiChunkFixture } from "./helpers/e2e-fixture.js";
 import { buildFixture as buildIncrementalFixture } from "./helpers/e2e-incremental-fixture.js";
 import { buildManifestSidecar, buildPvmAppManifest } from "./helpers/e2e-manifest-fixture.js";
@@ -19,11 +19,15 @@ import { createClient } from "polkadot-api";
 import { getWsProvider } from "polkadot-api/ws";
 import { probeSignerPopStatus } from "./helpers/probe-pop-status.js";
 import { resolveE2eEnv, resolveE2eEnvId } from "./helpers/e2e-env.js";
-import { encodeContenthash } from "@parity/polkadot-app-deploy/deploy";
+import { encodeContenthash, createCID, deriveRootSigner, selectStorageReconnect, setBulletinStack, storeChunkedContent } from "@parity/polkadot-app-deploy/deploy";
+import { loadStack } from "../dist/stacks.js";
 import { fetchManifestRoundtrip } from "@parity/polkadot-app-deploy/manifest-roundtrip";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
 import { getTxCreator } from "polkadot-api/tx-creator";
+import { readAccountAuthorization } from "../dist/pool.js";
+import { connectPeopleClient } from "../dist/personhood/people-client.js";
+import { e2eDevPerson, E2E_PERSON_COLLECTION } from "../tools/lib/e2e-dev-person.mjs";
 import {
   assertDeploySucceeded,
   assertStdoutMatches,
@@ -2875,6 +2879,99 @@ describe("e2e", { skip: !ENABLED }, () => {
         }
       } finally {
         fs.rmSync(fixtureDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("S-CLAIM-CHECK: --claim-long-term-storage reads the live People chain and stops for a key that no person registered", { skip: SCENARIO !== "s-claim-check" }, () => {
+    test("random ring-VRF entropy: exit code 78 after the context check, before the Bulletin connection", { timeout: DEPLOY_TIMEOUT_MS }, async () => {
+      const { fixtureDir } = await mutateFixture(RUN_TAG);
+      try {
+        const result = await runBulletinDeploy({
+          expectFail: true,
+          args: [fixtureDir, "e2eclaimcheck", "--tag", process.env.DEPLOY_TAG, "--env", E2E_ENV_ID, ...directSignerArgs(), "--claim-long-term-storage", "lite"],
+          env: { PERSON_RING_VRF_ENTROPY: `0x${randomBytes(32).toString("hex")}` },
+          timeoutMs: DEPLOY_TIMEOUT_MS,
+        });
+        const output = `${result.stdout}\n${result.stderr}`;
+        assert.equal(result.code, 78,
+          `>> FAIL: S-CLAIM-CHECK: a key that no person registered can never claim, so the run must stop with exit code 78, got ${result.code}; see the forensic log`);
+        assertStdoutMatches(output, /Proof context: the derivation matches Resources\.notification_context_for and Resources\.stmt_store_slot_context_for/, {
+          scenario: "S-CLAIM-CHECK",
+          what: "the check must read the People runtime and confirm the ring-VRF context derivation",
+          hint: "a missing line means the People chain read failed before the context check: metadata v16, the AsResources pipeline, the collection identifier, or the context view functions changed.",
+        });
+        assertStdoutMatches(output, /does not list member key \S+ in the LitePeople collection/, {
+          scenario: "S-CLAIM-CHECK",
+          what: "the run must stop because the People chain does not list the key",
+        });
+        assert.ok(!/Using direct signer/.test(output),
+          ">> FAIL: S-CLAIM-CHECK: the run connected to Bulletin before the claim check stopped it, so a wrong key would show only after the upload started");
+      } finally {
+        fs.rmSync(fixtureDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("S-CLAIM: the E2E dev person claims long-term storage for a new account, and the account stores on Bulletin with it", { skip: SCENARIO !== "s-claim" }, () => {
+    const DEV_PERSON_SETUP_KINDS = new Set(["NotAPerson", "NotInRing"]);
+
+    async function devPersonClaimant(stack) {
+      const people = await connectPeopleClient(stack);
+      try {
+        const { person } = await e2eDevPerson(people.unsafeApi);
+        return { stack, personRingVrfEntropy: person.entropy, collection: E2E_PERSON_COLLECTION };
+      } finally {
+        people.disconnect();
+      }
+    }
+
+    async function authorizationOf(bulletin, account) {
+      const client = createClient(getWsProvider(bulletin));
+      try {
+        return await readAccountAuthorization(client.getUnsafeApi(), account);
+      } finally {
+        client.destroy();
+      }
+    }
+
+    test("People chain claim, Bulletin authorization, one stored chunk and its root", { timeout: DEPLOY_TIMEOUT_MS }, async (t) => {
+      const stack = await loadStack({ env: E2E_ENV_ID });
+      // Two short junctions: the key library rejects a junction over 31 bytes, and
+      // RUN_TAG plus a timestamp is 33 bytes in CI (it passed locally, where RUN_TAG is short).
+      const derivationPath = `//e2e-claim/${process.env.GITHUB_RUN_ID ?? "local"}/${Date.now()}`;
+      const { ss58 } = deriveRootSigner(ALICE_MNEMONIC, derivationPath);
+      const claimant = await devPersonClaimant(stack);
+      assert.equal(await authorizationOf(await resolveE2eBulletinRpc(), ss58), null,
+        `>> FAIL: S-CLAIM: the new account ${ss58} already holds a Bulletin authorization, so the run cannot show that the claim gave it one`);
+      setBulletinStack(stack);
+      let provider;
+      try {
+        provider = await selectStorageReconnect({ mnemonic: ALICE_MNEMONIC, derivationPath }, claimant)();
+      } catch (error) {
+        const kind = error.cause?.kind;
+        if (kind === "ClaimsExhausted") {
+          t.skip(`the E2E dev person has no claim left on ${E2E_ENV_ID}: ${error.message}`);
+          return;
+        }
+        if (!DEV_PERSON_SETUP_KINDS.has(kind)) throw error;
+        failWith({
+          scenario: "S-CLAIM",
+          message: `the E2E dev person cannot claim on ${E2E_ENV_ID}: ${error.message}`,
+          hint: `run node tools/setup-e2e-dev-person.mjs --env ${E2E_ENV_ID}; it registers the dev person and waits until a ring root covers its key`,
+        });
+      }
+      try {
+        assert.ok(await readAccountAuthorization(provider.unsafeApi, ss58),
+          `>> FAIL: S-CLAIM: Bulletin shows no authorization for ${ss58} after the storage provider claimed and waited for it`);
+        const bytes = new TextEncoder().encode(`polkadot-app-deploy S-CLAIM ${RUN_TAG} ${randomBytes(16).toString("hex")}`);
+        const stored = await storeChunkedContent([bytes], provider);
+        for (const probe of await probeChunks([createCID(bytes).toString(), stored.storageCid], { client: provider.client })) {
+          assert.equal(probe.present, true,
+            `>> FAIL: S-CLAIM: ${probe.cid} is not on Bulletin after ${ss58} stored it with the claimed authorization (probe: ${probe.failureReason ?? "absent"})`);
+        }
+      } finally {
+        provider.client.destroy();
       }
     });
   });

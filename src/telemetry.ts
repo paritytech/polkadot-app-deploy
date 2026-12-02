@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import pkg from "../package.json";
-import { InsufficientFundsError, BUILT_IN_STACK_ORIGIN, GENESIS_ERROR_PHRASES } from "./errors.js";
+import { BUILT_IN_STACK_ORIGIN, GENESIS_ERROR_PHRASES } from "./errors.js";
 import { maybeWriteMemoryReport, sampleFromBytes, type MemorySampleMb, type DeployContextForReport, type MemoryReport } from "./memory-report.js";
 import { writeRunState } from "./run-state.js";
 import type { CodePath } from "./code-paths.js";
@@ -544,6 +544,8 @@ export function computeDeployOutcome(
 //   naming.name_unavailable        — contract reverted NameNotAvailable: the name is taken or otherwise not registrable
 //   signer.invalid_mnemonic        — the supplied mnemonic is not valid BIP39
 //   storage.allowance_insufficient — Bulletin allowance too small for the upload ("insufficient ... authorization"). Named without the Sentry-masked substring, see storage.rejected
+//   storage.claim_ineligible       — --claim-long-term-storage: the person cannot claim now: the key of PERSON_RING_VRF_ENTROPY is not registered in the collection, is not in a ring yet, or the person spent the period's claims. The error type sets this kind; no message rule does
+//   storage.claim_incomplete       — --claim-long-term-storage: the People chain or Bulletin did not complete the claim: unsupported runtime, rejected claim, claim without a result in time, failed allocation, or no authorization over XCM in time. The error type sets this kind; no message rule does
 //   tool.ipfs_missing              — the ipfs CLI is required (kubo merkleizer) but not installed
 //   tool.out_of_memory             — the Node process ran out of heap
 //   tool.external_signer_unsupported — external signer mode combined with dotns-cli, which does not support it
@@ -603,6 +605,8 @@ export type DeployErrorKind =
   | 'naming.name_unavailable'
   | 'signer.invalid_mnemonic'
   | 'storage.allowance_insufficient'
+  | 'storage.claim_ineligible'
+  | 'storage.claim_incomplete'
   | 'tool.ipfs_missing'
   | 'tool.out_of_memory'
   | 'tool.external_signer_unsupported'
@@ -852,6 +856,8 @@ export const ERROR_KIND_CATEGORY: Record<DeployErrorKind, DeployErrorCategory> =
   'signer.invalid_mnemonic': 'user',
   'storage.rejected': 'user',
   'storage.allowance_insufficient': 'user',
+  'storage.claim_ineligible': 'user',
+  'storage.claim_incomplete': 'environment',
   'user.aborted': 'user',
   'signer.phone_confirmation_unavailable': 'user',
   'tool.invariant': 'internal',
@@ -860,6 +866,10 @@ export const ERROR_KIND_CATEGORY: Record<DeployErrorKind, DeployErrorCategory> =
   'tool.external_signer_unsupported': 'internal',
   'unknown': 'unknown',
 };
+
+function errorKindProperty(error: unknown): DeployErrorKind | undefined {
+  return (error as { deployErrorKind?: DeployErrorKind } | null | undefined)?.deployErrorKind;
+}
 
 // Single computation for the message-derived classification attributes any
 // error-ending span writes. Every path that stamps `deploy.error` (or a leaf
@@ -871,9 +881,7 @@ function classifyErrorForSpan(errorOrMessage: unknown): { kind: DeployErrorKind;
     ? errorOrMessage
     : (errorOrMessage as Error | undefined)?.message ?? String(errorOrMessage);
   return {
-    kind: errorOrMessage instanceof InsufficientFundsError
-      ? errorOrMessage.deployErrorKind
-      : classifyErrorKind(raw),
+    kind: errorKindProperty(errorOrMessage) ?? classifyErrorKind(raw),
     message: sanitizeErrorMessage(raw),
     pattern: analyseErrorPattern(raw),
     raw,
@@ -1191,7 +1199,7 @@ function recordDeployFailure(span: any, error: unknown): void {
   // Propagated from the leaf chain-op span up to the root deploy span so
   // dashboards can group by deploy.error_kind without drilling into child spans.
   setDeployErrorOnSpan(span, error);
-  const typedKind = error instanceof InsufficientFundsError ? error.deployErrorKind : undefined;
+  const typedKind = errorKindProperty(error);
   const errorCategory = typedKind ? categoryOf(typedKind, msg) : classifyDeployError(msg);
   span.setAttribute("deploy.error_category", errorCategory);
   currentErrorCategory = errorCategory;

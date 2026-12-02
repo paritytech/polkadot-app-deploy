@@ -23,6 +23,8 @@
  *            top-up source after Alice ROOT; no scenario signs a registration as Bob.
  *            His balance stays in the daily funding alarm.
  *   s3       ownerOf(S3_OWNED_LABEL.<tld>) equals Bob's H160 (the scenario's own precheck).
+ * A funding reason carries `refill`: the derivation paths select-env may top up
+ * (#1749), empty unless the env self-heals. Still read-only; it transfers nothing.
  * ipfs/kubo is deliberately absent: tooling is not an env property and the kubo
  * install steps already hard-fail.
  *
@@ -47,7 +49,7 @@ const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const fmtPas = (planck, f) => (planck === null || planck === undefined ? "n/a" : f(planck));
 
 const ok = (detail) => ({ status: "ok", ...(detail ? { detail } : {}) });
-const notReady = (reason) => ({ status: "not-ready", reason });
+const notReady = (reason, refill) => ({ status: "not-ready", reason, ...(refill?.length ? { refill } : {}) });
 const unknown = (reason) => ({ status: "unknown", reason });
 const msgOf = (e) => (e?.message ?? String(e)).slice(0, 200);
 
@@ -68,11 +70,17 @@ export function verdictProfile({ profile, error }, knownProfiles) {
  * funding: the output of funding-verdict's evaluateEnv. `fmt` formats plancks for the reason
  * (the deploy's own fmtPas). Gating = every row except NON_GATING_LABELS.
  */
-export function verdictFunding(envResult, fmt = (n) => (Number(n) / 1e10).toFixed(4)) {
+export function verdictFunding(envResult, fmt = (n) => (Number(n) / 1e10).toFixed(4), refillable = false) {
   const gating = envResult.results.filter((r) => !NON_GATING_LABELS.has(r.label));
   const failed = gating.filter((r) => r.verdict === "FAIL");
   if (failed.length > 0) {
-    return notReady(failed.map((r) => `${r.label} has ${fmtPas(r.free, fmt)} PAS, below the ${fmtPas(r.floor, fmt)} PAS floor`).join("; "));
+    // #1749: `refill` names the derivation paths select-env may top up, and is
+    // empty unless the env self-heals. Only `dotns` rows qualify: the root and
+    // refill roles ARE the funding sources, so their shortfall stays a human step.
+    return notReady(
+      failed.map((r) => `${r.label} has ${fmtPas(r.free, fmt)} PAS, below the ${fmtPas(r.floor, fmt)} PAS floor`).join("; "),
+      refillable ? failed.filter((r) => r.role === "dotns").map((r) => r.path) : [],
+    );
   }
   const unread = gating.filter((r) => r.verdict === "ERROR");
   if (unread.length > 0) return unknown(unread.map((r) => `${r.label}: ${r.note}`).join("; "));
@@ -103,7 +111,7 @@ export function summarize(envId, checks) {
     env: envId,
     ready: !entries.some(([, c]) => c.status === "not-ready"),
     checks,
-    reasons: entries.filter(([, c]) => c.status === "not-ready").map(([check, c]) => ({ check, reason: c.reason })),
+    reasons: entries.filter(([, c]) => c.status === "not-ready").map(([check, c]) => ({ check, reason: c.reason, ...(c.refill ? { refill: c.refill } : {}) })),
     unknown: entries.filter(([, c]) => c.status === "unknown").map(([check]) => check),
   };
 }
@@ -117,14 +125,14 @@ export const formatSummaryLine = (summary) => `ENV_READINESS ${JSON.stringify(su
  *   readers.s3owner() -> owner address | null          (throws on revert / transport error)
  * A reader that throws or hangs makes only that check unknown.
  */
-export async function checkReadiness({ envId, tld, knownProfiles, readers, timeoutMs = 120_000, fmt }) {
+export async function checkReadiness({ envId, tld, knownProfiles, readers, timeoutMs = 120_000, fmt, refillable = false }) {
   const run = async (name, fn, toVerdict, onError = (e) => unknown(`${name} read failed: ${msgOf(e)}`)) => {
     try { return toVerdict(await withTimeout(fn(), timeoutMs, `${name} read`)); } catch (e) { return onError(e); }
   };
   const s3Base = { label: S3_OWNED_LABEL, tld, expectedOwner: BOB_H160 };
   const [profile, funding, s3] = await Promise.all([
     run("profile", readers.profile, (r) => verdictProfile(r, knownProfiles)),
-    run("funding", readers.funding, (r) => verdictFunding(r, fmt)),
+    run("funding", readers.funding, (r) => verdictFunding(r, fmt, refillable)),
     // A revert is a meaningful answer for ownerOf; a timeout or transport error is not (verdictS3 tells them apart).
     run("s3 owner", readers.s3owner, (owner) => verdictS3({ ...s3Base, owner }), (error) => verdictS3({ ...s3Base, error })),
   ]);
@@ -154,6 +162,7 @@ async function main() {
   const { loadStack, stackSelectionOf } = await import("../dist/stacks.js");
   const { DotNS, DEFAULT_MNEMONIC, fmtPas: fmt, computeDomainTokenId } = await import("../dist/dotns.js");
   const { DOTNS_ABI_PROFILES } = await import("../dist/dotns-protocol.js");
+  const { isAutoReauthorizeAllowed } = await import("../dist/pool.js");
   const { SIGNERS, deriveSigners } = await import("./check-balances.mjs");
   const { gatherEnv } = await import("./funding-check.mjs");
 
@@ -205,6 +214,7 @@ async function main() {
     readers,
     timeoutMs,
     fmt,
+    refillable,
   });
   try { dotns?.disconnect(); } catch { /* best effort */ }
   console.log(renderHuman(summary));

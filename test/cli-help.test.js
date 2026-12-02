@@ -32,6 +32,14 @@ describe("CLI help surfaces", () => {
     assert.match(help, /pre-built CAR file/i);
   });
 
+  test("polkadot-app-deploy help documents --claim-long-term-storage", () => {
+    const help = runCli("bin/polkadot-app-deploy", "--help");
+    assert.match(help, /--claim-long-term-storage/, ">> FAIL: cli-help: the long-term storage claim flag is undocumented");
+    assert.match(help, /People chain/);
+    assert.match(help, /PERSON_RING_VRF_ENTROPY/, ">> FAIL: cli-help: the entropy variable of the claim is undocumented");
+    assert.match(help, /--claim-long-term-storage <full\|lite>/, ">> FAIL: cli-help: the flag takes the collection of the person's key as its value");
+  });
+
   test("polkadot-app-deploy help documents the transfer flow and command", () => {
     const help = runCli("bin/polkadot-app-deploy", "--help");
     assert.match(help, /--no-transfer-to-signedin-user/);

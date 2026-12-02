@@ -23,6 +23,7 @@ import {
   resolveDotnsConnectOptions,
   resolveProductSigner,
   selectStorageReconnect,
+  longTermStorageClaimSettings,
   setBulletinStack,
   type DeployOptions,
 } from "../deploy.js";
@@ -73,6 +74,8 @@ export interface PublishManifestOptions {
   storageSigner?: SignerTxCreator;
   /** SS58 address of the slot account. Required when storageSigner is set. */
   storageSignerAddress?: string;
+  claimLongTermStorage?: DeployOptions["claimLongTermStorage"];
+  personRingVrfEntropy?: string;
 }
 
 export interface PublishManifestResult {
@@ -157,11 +160,13 @@ export async function publishManifest(opts: PublishManifestOptions): Promise<Pub
   }
 
   const configDir = path.dirname(sourcePath);
+  const claimSettings = longTermStorageClaimSettings(opts);
 
   // Point Bulletin uploads at this stack before any storeFile/storeDirectory call: they use the
   // module-level endpoint and authorization policy, which an earlier deploy() may have set for
   // another chain.
   const stack = await loadStack({ env: opts.env, stack: opts.stack });
+  const longTermStorageClaim = claimSettings && { ...claimSettings, stack };
   // DotNS helpers append `.<tld>` internally, so callers of those helpers further down
   // pass the bare label, not this full domain.
   const envTld = stack.tld;
@@ -202,7 +207,7 @@ export async function publishManifest(opts: PublishManifestOptions): Promise<Pub
   // logs "Product deployer: …", and resolving twice would print the line
   // twice under --product-name.
   const signerOpts = manifestSignerOptions(opts);
-  const { iconCid, executableCids } = await manifestAssetUpload(selectStorageReconnect(signerOpts), {
+  const { iconCid, executableCids } = await manifestAssetUpload(selectStorageReconnect(signerOpts, longTermStorageClaim), {
     iconBytes,
     executables: config.executables,
     configDir,

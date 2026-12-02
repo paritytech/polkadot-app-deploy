@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { classifyRunnerLoss, isRunnerLossMessage, errorLines, collectJobs } = require("../.github/scripts/classify-runner-loss.cjs");
+const { classifyRunnerLoss, isRunnerLossMessage, errorLines, collectJobs, apiGetter, API_ATTEMPTS } = require("../.github/scripts/classify-runner-loss.cjs");
 
 // Real annotation texts from parity-default runner losses (bulletin #1622).
 const LOST_COMM =
@@ -168,5 +168,202 @@ describe("collectJobs: counted job set and unknown state (#1652, #1651)", () => 
     ]);
     const jobs = await collectJobs({ apiUrl: "https://x", repo: "o/r", runId: 9, attempt: 1, token: "t", fetchImpl });
     assert.equal(classifyRunnerLoss(jobs).verdict, "all-runner-loss");
+  });
+});
+
+// bulletin #1724/#1726: two "night not accounted" issues in two days, both on a plain
+// 502 from the jobs endpoint. Fail-closed is right; not retrying first is not.
+describe("apiGetter retries a transient GitHub failure", () => {
+  const noSleep = async () => {};
+
+  test("a 502 that then succeeds returns the body instead of throwing", async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return calls === 1
+        ? { ok: false, status: 502, json: async () => ({}) }
+        : { ok: true, status: 200, json: async () => ({ jobs: [] }) };
+    };
+    const get = apiGetter({ token: "t", fetchImpl, sleep: noSleep });
+    assert.deepEqual(await get("https://x/jobs"), { jobs: [] },
+      ">> FAIL: bulletin #1724: a single 502 from GitHub still fails the read, so the watchdog files a night it could have read on a retry");
+    assert.equal(calls, 2, ">> FAIL: bulletin #1724: expected exactly one retry after the 502");
+  });
+
+  test("a 404 is the answer, not a transient failure, so it is not retried", async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const get = apiGetter({ token: "t", fetchImpl, sleep: noSleep });
+    await assert.rejects(() => get("https://x/jobs"), /-> 404/);
+    assert.equal(calls, 1,
+      ">> FAIL: bulletin #1724: a 404 was retried, which delays a real error behind pointless backoff");
+  });
+
+  test("a 502 on every attempt still throws, so an unreadable night is filed", async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return { ok: false, status: 502, json: async () => ({}) };
+    };
+    const get = apiGetter({ token: "t", fetchImpl, sleep: noSleep });
+    await assert.rejects(() => get("https://x/jobs"), /-> 502/,
+      ">> FAIL: bulletin #1651: retrying must not turn a genuinely unreadable night into a silent pass");
+    assert.equal(calls, API_ATTEMPTS, `>> FAIL: bulletin #1724: expected ${API_ATTEMPTS} attempts, got ${calls}`);
+  });
+
+  test("a socket error is retried like a 502", async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("ECONNRESET");
+      return { ok: true, status: 200, json: async () => ({ jobs: [] }) };
+    };
+    const get = apiGetter({ token: "t", fetchImpl, sleep: noSleep });
+    assert.deepEqual(await get("https://x/jobs"), { jobs: [] },
+      ">> FAIL: bulletin #1724: a dropped socket is the same transient class as a 502 and must not fail the read outright");
+  });
+});
+
+// bulletin #1809/#1810: the per-red-job LOG fetch in collectJobs used to be a bare
+// fetchImpl call — one 502 read as "no log", which is exactly the runner-loss
+// signature, so a transient API error could flip a real failure into
+// all-runner-loss and defer the night's issue to a watchdog that then also
+// failed on its own 502. The log fetch now goes through fetchWithRetry, and
+// only a definitive 404 means "no log"; a 5xx that survives every retry throws
+// (fail closed, bulletin #1651).
+describe("collectJobs retries the job-log fetch before reading it as runner loss (bulletin #1809, bulletin #1810)", () => {
+  const noSleep = async () => {};
+  const ts = "2026-11-20T04:00:00Z";
+  const json = (body) => () => ({ ok: true, status: 200, json: async () => body });
+  const text = (body) => () => ({ ok: true, status: 200, text: async () => body });
+  const jobsRoute = ["/jobs?", json({ jobs: [{ id: 9, name: "Nightly S9", conclusion: "failure" }] })];
+  const annotationsRoute = ["/check-runs/9/annotations", json([])];
+
+  test("a 502 on the log fetch is retried; the log's ##[error] line is then read", async () => {
+    let logCalls = 0;
+    const fetchImpl = async (url) => {
+      if (url.includes("/jobs?")) return jobsRoute[1]();
+      if (url.includes("/annotations")) return annotationsRoute[1]();
+      if (url.includes("/logs")) {
+        logCalls += 1;
+        return logCalls === 1
+          ? { ok: false, status: 502, body: null }
+          : text(`${ts} ##[error]${SHUTDOWN}\n`)();
+      }
+      throw new Error(`unrouted ${url}`);
+    };
+    const jobs = await collectJobs({ apiUrl: "https://x", repo: "o/r", runId: 9, token: "t", fetchImpl, sleep: noSleep });
+    assert.equal(logCalls, 2, ">> FAIL: bulletin #1809: expected the 502 log fetch to be retried once");
+    assert.equal(classifyRunnerLoss(jobs).verdict, "all-runner-loss");
+  });
+
+  test("a 502 on every log attempt throws (fail closed) instead of reading as no-log runner loss", async () => {
+    let logCalls = 0;
+    const fetchImpl = async (url) => {
+      if (url.includes("/jobs?")) return jobsRoute[1]();
+      if (url.includes("/annotations")) return annotationsRoute[1]();
+      if (url.includes("/logs")) {
+        logCalls += 1;
+        return { ok: false, status: 502, body: null };
+      }
+      throw new Error(`unrouted ${url}`);
+    };
+    await assert.rejects(
+      collectJobs({ apiUrl: "https://x", repo: "o/r", runId: 9, token: "t", fetchImpl, sleep: noSleep }),
+      /\/logs -> 502/,
+      ">> FAIL: bulletin #1809/#1651: a persistently 5xx log endpoint must fail closed, not classify as runner loss",
+    );
+    assert.equal(logCalls, API_ATTEMPTS, ">> FAIL: bulletin #1809: expected the bounded retry count on the log fetch");
+  });
+
+  test("a socket error on the log fetch is retried like a 502", async () => {
+    let logCalls = 0;
+    const fetchImpl = async (url) => {
+      if (url.includes("/jobs?")) return jobsRoute[1]();
+      if (url.includes("/annotations")) return annotationsRoute[1]();
+      if (url.includes("/logs")) {
+        logCalls += 1;
+        if (logCalls === 1) throw new Error("ECONNRESET");
+        return text(`${ts} ##[error]${EXIT1}\n`)();
+      }
+      throw new Error(`unrouted ${url}`);
+    };
+    const jobs = await collectJobs({ apiUrl: "https://x", repo: "o/r", runId: 9, token: "t", fetchImpl, sleep: noSleep });
+    assert.equal(logCalls, 2);
+    assert.equal(classifyRunnerLoss(jobs).verdict, "none", ">> FAIL: bulletin #1809: after the retry the real failure log must classify as a real failure");
+  });
+
+  test("a 404 log is still 'no log' (runner loss) and is not retried", async () => {
+    let logCalls = 0;
+    const fetchImpl = async (url) => {
+      if (url.includes("/jobs?")) return jobsRoute[1]();
+      if (url.includes("/annotations")) return annotationsRoute[1]();
+      if (url.includes("/logs")) {
+        logCalls += 1;
+        return { ok: false, status: 404, body: null };
+      }
+      throw new Error(`unrouted ${url}`);
+    };
+    const jobs = await collectJobs({ apiUrl: "https://x", repo: "o/r", runId: 9, token: "t", fetchImpl, sleep: noSleep });
+    assert.equal(logCalls, 1, ">> FAIL: bulletin #1809: a 404 is the answer (BlobNotFound), not a transient failure — do not retry it");
+    assert.equal(classifyRunnerLoss(jobs).verdict, "all-runner-loss");
+  });
+});
+
+// bulletin #1809/#1810: the bulletin #1724 retry spanned about 1.75 s and a longer 502 still filed
+// a false "night not accounted" issue. The window is now 1, 2, 4, 8, 16 s.
+describe("GitHub API retry window (bulletin #1809, bulletin #1810)", () => {
+  const res502 = (retryAfter = null) => ({ ok: false, status: 502, headers: { get: (h) => (h.toLowerCase() === "retry-after" ? retryAfter : null) }, json: async () => ({}) });
+  const res200 = () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({ jobs: [] }) });
+
+  test("four consecutive 502s then a 200 succeeds, sleeping 1, 2, 4, 8 s", async () => {
+    const slept = [];
+    let calls = 0;
+    const fetchImpl = async () => (++calls <= 4 ? res502() : res200());
+    const get = apiGetter({ token: "t", fetchImpl, sleep: async (ms) => { slept.push(ms); } });
+    assert.deepEqual(await get("https://x/jobs"), { jobs: [] });
+    assert.deepEqual(slept, [1000, 2000, 4000, 8000], ">> FAIL: bulletin #1809: backoff must be 1, 2, 4, 8 s");
+  });
+
+  test("persistent 502 makes API_ATTEMPTS calls and sleeps 1, 2, 4, 8, 16 s", async () => {
+    const slept = [];
+    const get = apiGetter({ token: "t", fetchImpl: async () => res502(), sleep: async (ms) => { slept.push(ms); } });
+    await assert.rejects(() => get("https://x/jobs"), /-> 502/);
+    assert.deepEqual(slept, [1000, 2000, 4000, 8000, 16000]);
+    assert.equal(slept.length, API_ATTEMPTS - 1);
+  });
+
+  test("Retry-After: 3 sleeps 3000 ms", async () => {
+    const slept = [];
+    let calls = 0;
+    const fetchImpl = async () => (++calls === 1 ? res502("3") : res200());
+    await apiGetter({ token: "t", fetchImpl, sleep: async (ms) => { slept.push(ms); } })("https://x/j");
+    assert.deepEqual(slept, [3000]);
+  });
+
+  test("Retry-After: 120 is capped at 30000 ms", async () => {
+    const slept = [];
+    let calls = 0;
+    const fetchImpl = async () => (++calls === 1 ? res502("120") : res200());
+    await apiGetter({ token: "t", fetchImpl, sleep: async (ms) => { slept.push(ms); } })("https://x/j");
+    assert.deepEqual(slept, [30000]);
+  });
+
+  test("a socket error uses the plain backoff, and a retried response body is cancelled", async () => {
+    const slept = [];
+    let calls = 0;
+    let cancelled = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("ECONNRESET");
+      if (calls === 2) return { ...res502("5"), body: { cancel: async () => { cancelled += 1; } } };
+      return res200();
+    };
+    await apiGetter({ token: "t", fetchImpl, sleep: async (ms) => { slept.push(ms); } })("https://x/j");
+    assert.deepEqual(slept, [1000, 5000]);
+    assert.equal(cancelled, 1);
   });
 });

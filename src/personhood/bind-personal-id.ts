@@ -225,26 +225,34 @@ const capturePass = async ({
   // metadata) arrives here untyped, so callers would lose `kind`.
   let captured: CapturedExtensions | null;
   try {
-    captured = await captureExtensions(innerTx, {
-      // Immortal, as claim-pgas is. CheckMortality sits after AsPerson in the
-      // People pipeline, so its bytes are inside the implication the proof signs.
-      // A mortal era moves with the finalized head, so pass 1 and pass 2 could
-      // capture different bytes and the signature would not match the wire.
-      mortality: { mortal: false },
-      customSignedExtensions: {
-        [AS_PERSON_IDENTIFIER]: {
-          value: asPersonValue,
-          additionalSigned: new Uint8Array(),
-        },
-        [VERIFY_MULTI_SIGNATURE_IDENTIFIER]: {
-          value: Enum("Disabled"),
-        },
-        RestrictOrigins: {
-          value: new Uint8Array([0x01]),
-          additionalSigned: new Uint8Array(),
+    captured = await captureExtensions(
+      innerTx,
+      {
+        // Immortal, as claim-pgas is. CheckMortality sits after AsPerson in the
+        // People pipeline, so its bytes are inside the implication the proof signs.
+        // A mortal era moves with the finalized head, so pass 1 and pass 2 could
+        // capture different bytes and the signature would not match the wire.
+        mortality: { mortal: false },
+        customSignedExtensions: {
+          [AS_PERSON_IDENTIFIER]: {
+            value: asPersonValue,
+            additionalSigned: new Uint8Array(),
+          },
+          [VERIFY_MULTI_SIGNATURE_IDENTIFIER]: {
+            value: Enum("Disabled"),
+          },
+          RestrictOrigins: {
+            value: new Uint8Array([0x01]),
+            additionalSigned: new Uint8Array(),
+          },
         },
       },
-    });
+      // AsPerson lives only in the People runtime's newer extension pipeline
+      // (version 1), so the capture must read that pipeline's order and carry
+      // its version byte — reading version 0 would drop AsPerson from the
+      // assembled extrinsic.
+      AS_PERSON_IDENTIFIER,
+    );
   } catch (err: any) {
     throw new PersonalIdBindingError(`extension capture failed: ${err?.message ?? String(err)}`, {
       kind: "client_error",

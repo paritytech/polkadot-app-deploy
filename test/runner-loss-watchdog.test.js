@@ -82,6 +82,34 @@ describe("decide (stubbed GitHub API)", () => {
     await assert.rejects(run(api({ jobs: [report("success")], logStatus: 502 })), /log -> 502/);
     await assert.rejects(run(api({ jobs: [report("success")], runStatus: 500 })), /-> 500/);
   });
+  test("a transient 502 on the jobs listing is retried, not filed (bulletin #1809, #1810)", async () => {
+    // A later run: GET .../attempts/3/jobs -> 502 once, then the listing.
+    let jobsCalls = 0;
+    const a = api({ jobs: [report("success")], runAttempt: 2 });
+    const fetchImpl = async (url) => {
+      if (url.includes("/attempts/")) {
+        jobsCalls += 1;
+        if (jobsCalls === 1) return new Response("bad gateway", { status: 502 });
+      }
+      return a.fetchImpl(url);
+    };
+    const o = await run({ fetchImpl });
+    assert.equal(jobsCalls, 2, ">> FAIL: bulletin #1809: the 502 jobs listing must be retried before the watchdog gives up");
+    assert.equal(o.decision, "newer-attempt", ">> FAIL: bulletin #1809: after the retry the night is read and accounted, not filed");
+  });
+  test("a 502 on every jobs attempt still throws, so the night is filed (fail closed)", async () => {
+    let jobsCalls = 0;
+    const a = api({ jobs: [report("success")] });
+    const fetchImpl = async (url) => {
+      if (url.includes("/attempts/")) {
+        jobsCalls += 1;
+        return new Response("bad gateway", { status: 502 });
+      }
+      return a.fetchImpl(url);
+    };
+    await assert.rejects(run({ fetchImpl }), /-> 502/);
+    assert.ok(jobsCalls > 1, ">> FAIL: bulletin #1809/#1651: retries must happen before failing closed");
+  });
   test("no attempt given: refuses to guess", async () => {
     await assert.rejects(run(api({ jobs: [] }), { attempt: "" }), /RUN_ATTEMPT is required/);
   });

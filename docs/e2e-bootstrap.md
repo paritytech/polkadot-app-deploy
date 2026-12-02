@@ -9,7 +9,7 @@
 
 The E2E suite (`test/e2e.test.js`, driven by `.github/workflows/e2e.yml`) deploys real content to Paseo Bulletin testnet via `polkadot-app-deploy` and verifies the on-chain round-trip. It consumes the **shared default pool** (derived from `DEV_PHRASE` — the same pool real users hit in production) for Bulletin chunk upload, so no pool bootstrapping is required.
 
-Three one-time setup items are needed before the workflow can pass. Do them once per testnet lifetime (redo if testnet is wiped).
+Four one-time setup items are needed before the workflow can pass. Do them once per testnet lifetime (redo if testnet is wiped).
 
 ---
 
@@ -27,6 +27,10 @@ This repo's `tools/` ships one read-only diagnostic, `probe-env-health.mjs --env
 
 3. **Bulletin storage authorization (upload allowance).** Every account that uploads chunks must carry a `TransactionStorage` authorization; `polkadot-app-deploy` never self-authorizes. The authorizer is **per stack** — read `bulletinAuthorizer` from `assets/stack-policy.json` rather than assuming. It is `//Alice` on `paseo-next-v2` and `//Eve` on `preview`; signing as the wrong key is rejected with `Invalid / BadSigner` (see #1209, fixed in v0.14.2).
    - Grant: **pool accounts** via `polkadot-app-bootstrap --env <id>` (authorizes them using the stack's declared authorizer — see [`docs/bootstrap.md`](bootstrap.md)); **direct-mode signers** (the per-shard `//e2e-*` derivation paths) are authorized by the same operator out of band. Alice is the authorizer itself, and Bob only owns the S3 fixture name (never uploads), so neither needs its own storage grant.
+
+4. **E2E dev person (long-term storage claims).** S-CLAIM claims long-term storage on the People chain for a new account in every run. The claimant is a lite person whose ring-VRF key derives from the dev phrase under the personhood product of the network (`peopl.<suffix>`, with the People chain's `NetworkSuffix`) and the junction `bulletin-deploy-e2e`. The account `//e2e-person` of the dev phrase registers the key with `PeopleLite.register_with_fee`, and `//Alice` on the People chain funds that account. The tool reads the amounts from the chain: it dry-runs the registration and takes the fee from the transfer to the PeopleLite pot in the dry run (75 PAS on the current runtimes), then adds the existential deposit and twice the estimated transaction fee. A registration that the chain would reject stops in the dry run, before any transaction. The current runtimes give a person 100 claims per 14-day period. When the dev person has no claim left in the current period, S-CLAIM is skipped with a note until the next period: the key derives from the public dev phrase, so anyone can spend its claims.
+   - Check: `node tools/setup-e2e-dev-person.mjs --env <id> --check` (dry run and signing only, no transaction)
+   - Grant: `node tools/setup-e2e-dev-person.mjs --env <id>` registers the key on environments with `bulletinAutoAuthorize`, then waits until a ring root covers it
 
 The per-environment sections below are the step-by-step procedures that satisfy these.
 

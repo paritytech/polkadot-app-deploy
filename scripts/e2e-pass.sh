@@ -164,6 +164,8 @@ case "$MODE" in
     # wsHaltCallback fix (#287) prevents the activeBroadcasts.forEach OOM.
     run s8 direct js
     run s-store-blocks pool js
+    run s-claim-check direct js
+    run s-claim direct js
     ;;
 
   *)

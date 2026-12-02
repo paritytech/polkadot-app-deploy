@@ -104,10 +104,48 @@ function errorLines(logText) {
 
 const ghHeaders = (token) => ({ Authorization: `bearer ${token}`, Accept: "application/vnd.github+json" });
 
+// GitHub answers a healthy endpoint with a 5xx often enough that the watchdog
+// filed two false "night not accounted" issues in two days (bulletin #1724, #1726) on
+// plain 502s, and a third one on the jobs listing of a later run (bulletin
+// #1809, #1810). Those statuses, and a 429, are retried with bounded backoff;
+// anything else is the answer and is returned as-is for the caller to throw on.
+//
+// The first window (bulletin #1724) was 250, 500 and 1000 ms: about 1.75 s in all,
+// and a 502 lasting longer still filed a false issue (bulletin #1809, #1810). It
+// is now 6 attempts with 1, 2, 4, 8 and 16 s of backoff (about 31 s), and a
+// numeric Retry-After header (seconds, capped at 30 s) wins when GitHub sends one.
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const API_ATTEMPTS = 6;
+const BACKOFF_BASE_MS = 1000;
+const RETRY_AFTER_CAP_MS = 30000;
+
+function retryDelayMs(attempt, res) {
+  const ra = Number(res?.headers?.get?.("retry-after"));
+  if (Number.isFinite(ra) && ra > 0) return Math.min(ra * 1000, RETRY_AFTER_CAP_MS);
+  return BACKOFF_BASE_MS * 2 ** (attempt - 1);
+}
+
+async function fetchWithRetry(url, init, { fetchImpl, sleep, attempts = API_ATTEMPTS }) {
+  let res;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      res = await fetchImpl(url, init);
+      if (!RETRYABLE_STATUS.has(res.status) || attempt === attempts) return res;
+    } catch (e) {
+      // A socket error is the same transient class as a 502.
+      if (attempt === attempts) throw e;
+      res = undefined;
+    }
+    if (res?.body) await res.body.cancel().catch(() => {});
+    await sleep(retryDelayMs(attempt, res));
+  }
+  return res;
+}
+
 // A GET helper that throws on any non-2xx, so every read error surfaces.
-function apiGetter({ token, fetchImpl = fetch }) {
+function apiGetter({ token, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), attempts }) {
   return async (url) => {
-    const res = await fetchImpl(url, { headers: ghHeaders(token) });
+    const res = await fetchWithRetry(url, { headers: ghHeaders(token) }, { fetchImpl, sleep, attempts });
     if (!res.ok) throw new Error(`GET ${url} -> ${res.status}`);
     return res.json();
   };
@@ -130,9 +168,9 @@ async function listJobs({ apiUrl, repo, runId, attempt, get }) {
   return jobs;
 }
 
-async function collectJobs({ apiUrl, repo, runId, token, attempt, excludeRe, fetchImpl = fetch }) {
+async function collectJobs({ apiUrl, repo, runId, token, attempt, excludeRe, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const headers = ghHeaders(token);
-  const get = apiGetter({ token, fetchImpl });
+  const get = apiGetter({ token, fetchImpl, sleep });
   const jobs = await listJobs({ apiUrl, repo, runId, attempt, get });
   const counted = jobs.filter((j) => isCountedJob(j, excludeRe));
   // A counted job without a conclusion is still queued or running: the verdict
@@ -149,16 +187,28 @@ async function collectJobs({ apiUrl, repo, runId, token, attempt, excludeRe, fet
     // or neither annotation nor log exists. Fall back to the log in that case.
     let hasLog = true;
     if (annotations.length === 0) {
-      const res = await fetchImpl(`${apiUrl}/repos/${repo}/actions/jobs/${j.id}/logs`, { headers });
-      hasLog = res.ok;
-      if (res.ok) annotations.push(...errorLines(await res.text()));
-      else if (res.body) await res.body.cancel().catch(() => {});
+      // Same transient class as the jobs listing (bulletin #1809, #1810): a 502 or a
+      // dropped socket here must be retried, not read as "no log" — that
+      // would misclassify a real failure as a lost runner. Only a definitive
+      // 404 (BlobNotFound: the runner died before writing anything) means no
+      // log; a 5xx that survives every retry fails closed via the throw.
+      const res = await fetchWithRetry(`${apiUrl}/repos/${repo}/actions/jobs/${j.id}/logs`, { headers }, { fetchImpl, sleep });
+      if (res.ok) {
+        hasLog = true;
+        annotations.push(...errorLines(await res.text()));
+      } else if (res.status === 404) {
+        hasLog = false;
+        if (res.body) await res.body.cancel().catch(() => {});
+      } else {
+        if (res.body) await res.body.cancel().catch(() => {});
+        throw new Error(`GET ${apiUrl}/repos/${repo}/actions/jobs/${j.id}/logs -> ${res.status}`);
+      }
     }
     return { name: j.name, conclusion: j.conclusion, annotations, hasLog };
   });
 }
 
-module.exports = { classifyRunnerLoss, isRunnerLossMessage, isRunnerLossJob, errorLines, collectJobs, listJobs, apiGetter, ghHeaders };
+module.exports = { classifyRunnerLoss, isRunnerLossMessage, isRunnerLossJob, errorLines, collectJobs, listJobs, apiGetter, fetchWithRetry, ghHeaders, API_ATTEMPTS };
 
 async function main() {
   const jobs = await collectJobs({

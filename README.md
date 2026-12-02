@@ -79,6 +79,7 @@ Key options:
 | `--env <id>` | Built-in stack id or alias (default: `paseo-next-v2`). Run `--list-environments` to see available IDs. |
 | `--stack <link\|url\|file>` | Deploy to a stack that is not built in: a `polkadotapp://stack` link, a descriptor URL or a descriptor file. Cannot be combined with `--env`. |
 | `--mnemonic "..."` | DotNS owner mnemonic (or set `MNEMONIC`, then `DOTNS_MNEMONIC`). Alternative to session signing. |
+| `--claim-long-term-storage <full\|lite>` | When the storage account has no unexpired Bulletin authorization, claim a long-term storage slot on the People chain as a full or lite person and wait for the authorization. Requires `PERSON_RING_VRF_ENTROPY` and `--mnemonic`. See [Long-term storage claims](#long-term-storage-claims). |
 | `--no-transfer-to-signedin-user` | When signed in, sign every DotNS tx with your mobile session instead of the default register-as-worker-then-hand-over flow. |
 | `--to <0xH160>` | Recipient address for the `transfer` subcommand. Defaults to the signed-in account; the zero address is refused. |
 | `--js-merkle` | Use pure-JS merkleization (no IPFS Kubo binary required). |
@@ -88,6 +89,96 @@ Key options:
 | `--version` | Print the installed version and exit. |
 
 Subcommands: `login`, `logout`, `whoami` (session management, above) and `transfer <domain.dot>` (hand a name you registered to the signed-in account or `--to`).
+
+## Long-term storage claims
+
+A person registered on the People chain can claim long-term storage for any account: the People
+chain checks an anonymous ring-VRF proof of membership and sends `authorize_account` for that
+account to Bulletin. With `--claim-long-term-storage`, polkadot-app-deploy does this itself when the
+storage account has no unexpired Bulletin authorization.
+
+The flag is for a deploy that signs with a key of its own, for example in CI. It is not for a
+deploy that signs through `login`: the Polkadot App authorizes the storage account of a login
+session.
+
+### Storage account
+
+The claim authorizes the account that signs the Bulletin `store` transactions: the account of
+`--mnemonic` (with `--derivation-path` if set) or the product account of `--product-name`. The flag
+does not change which account signs.
+
+The flag requires `--mnemonic` (or `MNEMONIC`) and stops without it. A run with the flag does not
+use a pool account, the login session or the testnet auto-authorization, so the claim is the only
+source of the authorization. That holds for the content upload and for the manifest phase of a
+deploy with a product config.
+
+A claim makes the storage account public together with the claimer's collection (full or lite
+person) and ring.
+
+### Person key
+
+The proof requires the ring-VRF key of the person. The flag reads the entropy of that key from
+the `PERSON_RING_VRF_ENTROPY` environment variable:
+
+```sh
+PERSON_RING_VRF_ENTROPY=0x... MNEMONIC="..." polkadot-app-deploy ./dist my-app.dot --claim-long-term-storage lite
+```
+
+`PERSON_RING_VRF_ENTROPY` is the 32-byte entropy of the ring-VRF (Bandersnatch) key that the
+person registered on the People chain, in hex with an optional `0x` prefix. It is the seed that
+the ring-VRF library expands into the secret key (the input of `member_from_entropy`), not the
+expanded key. The software that registered the person has the value. For a key of the RFC-0022
+scheme it is the ring-VRF entropy of the product `peopl.<network>` at index 0 (full person) or
+index 1 (lite person). It is not the ring-VRF domain entropy of that product and not the entropy
+of the recovery phrase.
+
+The flag's value is the collection of the key: `full` for a full person (the People collection)
+or `lite` for a lite person (the LitePeople collection). The deploy computes the member key from
+the entropy, looks it up in that collection only, and claims with that collection. The mnemonic of
+the deploy only signs and can belong to any account.
+
+### Check at the start of a run
+
+Every run with the flag checks the key on the People chain before it connects to Bulletin: the
+claim's transaction extensions (metadata v16), the ring-VRF context derivation (compared with the
+runtime's `Resources.notification_context_for` and `Resources.stmt_store_slot_context_for` view
+functions), the collection, and that the collection lists the key. A key that the collection does
+not list stops the run with exit code 78, also while the storage account still has an
+authorization. So a wrong value shows on the first run, not when a claim is due.
+
+A wrong value has the same form as a right one: a domain entropy, a recovery-phrase entropy, an
+expanded key, or the key of the other collection. The lookup is the only check that can find it.
+If the People chain cannot be read, the run continues; a claim reads it again when one is due.
+
+Whoever has the value can act as this person on the People chain, so store it like a mnemonic.
+It is one key: it does not give access to an account, and the full and the lite membership of
+one recovery phrase have different keys.
+
+### Steps of a claim
+
+1. It reads the proof inputs from the People chain: the network suffix
+   (`NetworkSuffix.NetworkSuffix`), the collection identifier (`Members.IdentifiersOf` of the
+   `People` or `PeopleLite` pallet), the ring (`Members`), the period (`Timestamp.Now`,
+   `Resources.LongTermStoragePeriodDuration`), the claims per period and the spent aliases
+   (`Resources`), and the transaction extensions (metadata v16). It checks the context derivation
+   again before it builds a proof.
+2. It claims a slot of the current 14-day period (`Resources.claim_long_term_storage`, an
+   unsigned transaction carrying the proof) for the storage account. If another claim of the same
+   person takes the same slot at the same moment, for example a second CI run with the same
+   `PERSON_RING_VRF_ENTROPY`, it claims the next slot. It waits up to 3 minutes for the finalized
+   result. Without one, because the People chain does not finalize or the connection fails, the
+   run stops and claims no other slot: the claim it sent may still be included.
+3. It waits up to 5 minutes for the authorization on Bulletin, then uploads.
+
+An account with an unexpired authorization claims nothing. A claim on an unexpired authorization
+would add allowance without moving its expiry, so claims happen only once the authorization is
+missing or expired; each one starts a fresh authorization window.
+
+Failures: a flag value other than `full` or `lite`, a missing or malformed
+`PERSON_RING_VRF_ENTROPY`, a run without `--mnemonic`, or a key that the collection
+does not list exits with code 78. A key still waiting for a ring, a spent period, a claim without
+a result in time, or an authorization that has not arrived yet exits with code 1; run again
+later. The next run reads the authorization first and claims only if it is still missing.
 
 ## Environments
 

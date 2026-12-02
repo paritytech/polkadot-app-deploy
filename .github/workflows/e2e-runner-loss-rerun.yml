@@ -128,12 +128,18 @@ jobs:
           TITLE: ${{ steps.decide.outputs.title }}
           REASON: ${{ steps.decide.outputs.reason }}
         run: |
+          # Every API call below retries transient failures (curl retries
+          # 429/5xx and network errors): a single 502 here must not turn into
+          # a missing comment or a duplicate issue (bulletin #1809, #1810). --retry 4
+          # with --retry-delay 2 and --retry-max-time 60 bounds the backoff
+          # (2s, 4s, 8s, capped) inside the step's budget; --max-time 30 still
+          # bounds each attempt.
           TITLE="${TITLE:-Nightly E2E failure: runner-loss night not accounted (run $RUN_ID)}"
           BODY=$(printf 'Attempt %s of the nightly run %s ended red and nightly-report deferred its failure issue to the runner-loss watchdog (every red leg looked like a lost runner, or the report state could not be read). No newer attempt accounts for the night: %s.\n\nRe-run the failed jobs by hand, or investigate.\n\n- Run: %s\n- Watchdog: %s' \
             "$RUN_ATTEMPT" "$RUN_URL" "${REASON:-the watchdog failed}" "$RUN_URL" "$WATCHDOG_URL")
           if [ -z "$DEDUP_LABEL" ]; then
             echo "::warning::no dedup label from the report; filing an unlabelled issue"
-            curl -fsSL --max-time 30 -X POST \
+            curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -X POST \
               -H "Authorization: bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "$API_URL/repos/$REPO/issues" \
@@ -143,7 +149,7 @@ jobs:
           # Same sequence as nightly-report's Open failure issue (#1532): look
           # the label up, comment if an issue has it, else create label + issue.
           # A failed lookup reads as "none found" and files.
-          EXISTING=$(curl -fsSL --max-time 30 -G \
+          EXISTING=$(curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -G \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             --data-urlencode "labels=$DEDUP_LABEL" \
@@ -153,20 +159,20 @@ jobs:
             | jq -r 'map(select(has("pull_request") | not)) | (.[0].number // empty)' || true)
           if [ -n "$EXISTING" ]; then
             echo "Open issue #$EXISTING is labelled \"$DEDUP_LABEL\"; commenting."
-            curl -fsSL --max-time 30 -X POST \
+            curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -X POST \
               -H "Authorization: bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "$API_URL/repos/$REPO/issues/$EXISTING/comments" \
               -d "$(jq -n --arg body "$BODY" '{body: $body}')"
             exit 0
           fi
-          curl -fsSL --max-time 30 -o /dev/null -X POST \
+          curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -o /dev/null -X POST \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "$API_URL/repos/$REPO/labels" \
             -d "$(jq -n --arg name "$DEDUP_LABEL" '{name: $name, color: "ededed", description: "Nightly/release failure-issue dedup key (#1532) — do not remove from an open nightly-report issue."}')" \
             || true
-          curl -fsSL --max-time 30 -X POST \
+          curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -X POST \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "$API_URL/repos/$REPO/issues" \

@@ -1,4 +1,4 @@
-import { test, describe, after, beforeEach, afterEach } from "node:test";
+import { test, describe, after, beforeEach, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { collectUnitTestFiles } from "../scripts/run-unit-tests.mjs";
 import { probeSignerPopStatus } from "./helpers/probe-pop-status.js";
@@ -6,7 +6,7 @@ import { createCliTestEnv, setupIsolatedHome, writeLocalStack } from "./helpers/
 // Personhood bootstrap imports (loaded after build)
 import { formatPersonhoodRemediation, formatPopShortfallReason, classifyAliasAccountRow, shortNamesClosedReason, soulboundTransferReason, reservedForOwnClaimReason } from "../dist/dotns.js";
 import { getAdapter, HIGHEST_VERIFIED_DOTNS_RELEASE } from "../dist/dotns-protocol.js";
-import { concatBytes, compactEncode, blake2_256, encodeMembers, bytesToHex, hexToBytes, indexExtensions } from "../dist/personhood/encoding.js";
+import { concatBytes, compactEncode, blake2_256, encodeMembers, bytesToHex, hexToBytes, indexExtensions, readExtensionPipelines, pickExtensionPipeline, readExtensionOrder, buildV5GeneralExtrinsic, extensionValuesFromPayload } from "../dist/personhood/encoding.js";
 import { deriveMemberEntropy } from "../dist/personhood/member-key.js";
 import { probeBootstrapState, nextBootstrapAction, runBootstrap } from "../dist/personhood/bootstrap.js";
 import { reproveAliasToAccount } from "../dist/personhood/reprove.js";
@@ -28,7 +28,8 @@ const require = createRequire(import.meta.url);
 import { deploy, chunk, createCID, computeStorageCid, encodeContenthash, deriveRootSigner, encryptContent, ENCRYPT_MAGIC, ENCRYPT_SALT_LEN, ENCRYPT_NONCE_LEN, ENCRYPT_TAG_LEN, isConnectionError, InsufficientFundsError, isBenignTeardownError, NonRetryableError, EXIT_CODE_NO_RETRY, friendlyChainError, estimateUploadBytes, CHUNK_MORTALITY_PERIOD, storeChunkedContent, resolveDotnsConnectOptions, checkDeploySize, resolveReproducibleTimestamp, __assignDenseNoncesForTest, assertSubdomainOwnerMatchesSigner, __selectStorageProviderModeForTest, interpretBitswapResult, probeP2pRetrieval, computePhoneSigningSteps, makeBulletinStatusHandler, reconcileTimedOutChunk, readBoundedChunkNonce, __waitForChainLivenessForTest, resolveBulletinEndpoints, setBulletinEndpoints, setBulletinStack, bulletinSelection, formatSubdomainParentError, partitionFinalityProbe } from "../dist/deploy.js";
 import { WsEvent } from "polkadot-api/ws";
 import { subnameNestingLevels } from "../dist/subname-depth.js";
-import { validateDomainLabel, sanitizeDomainLabel, buildLabelAlternatives, stripTrailingDigits, countTrailingDigits, parseDomainName, fetchNonce, verifyNonceAdvanced, TX_TIMEOUT_MS, TX_CHAIN_TIME_BUDGET_MS, TX_WALL_CLOCK_CEILING_MS, DOTNS_TX_MAX_ATTEMPTS, classifyTxRetryDecision, dotnsRetryBackoffMs, shouldRetryTxAttempt, shouldRegateBeforeResign, VERIFY_EFFECT_CHAIN_SECONDS, CONNECTION_TIMEOUT_MS, DotNS, OPERATION_TIMEOUT_MS, ProofOfPersonhoodStatus, parseProofOfPersonhoodStatus, isCommitmentMature, isCommitmentTimingBarerevert, classifyDotnsLabel, canRegister, convertToHexString, __formatContractDryRunFailureForTest, formatDispatchError, makeRetryStatusFilter, WatcherSilentNoEventError, verifyEffectWithGrace, NONCE_ADVANCE_VERIFY_RETRIES, NONCE_ADVANCE_VERIFY_RETRY_INTERVAL_MS, classifyWatcherSilentFastFail, ReviveClientWrapper, TX_KIND_BEST_BLOCK, TX_KIND_HASH, withRetry, REVIVE_ADDRESS_ATTEMPTS, pickVerifyEndpoint, CONTENTHASH_VERIFY_ATTEMPTS, nonceContentionBackoffMs, isNonceContentionAmbiguous, reacquireNonceOnContention, DOTNS_NONCE_CONTENTION_MAX_ATTEMPTS, shouldSkipTextWrite, TX_KIND_SKIPPED, classifyRegistrability, formatUnregistrableReason, decideRegistrabilityOutcome, PHONE_APPROVAL_MS, PHONE_SILENCE_MAX_REARMS, TX_NO_PROGRESS_MS, PhoneSilenceNonRetryableError, DEFAULT_TLD } from "../dist/dotns.js";
+import { validateDomainLabel, sanitizeDomainLabel, buildLabelAlternatives, stripTrailingDigits, countTrailingDigits, parseDomainName, fetchNonce, verifyNonceAdvanced, TX_TIMEOUT_MS, TX_CHAIN_TIME_BUDGET_MS, TX_WALL_CLOCK_CEILING_MS, DOTNS_TX_MAX_ATTEMPTS, classifyTxRetryDecision, dotnsRetryBackoffMs, shouldRetryTxAttempt, shouldRegateBeforeResign, VERIFY_EFFECT_CHAIN_SECONDS, CONNECTION_TIMEOUT_MS, DotNS, OPERATION_TIMEOUT_MS, ProofOfPersonhoodStatus, parseProofOfPersonhoodStatus, isCommitmentMature, isCommitmentTimingBarerevert, classifyDotnsLabel, canRegister, convertToHexString, __formatContractDryRunFailureForTest, formatDispatchError, makeRetryStatusFilter, WatcherSilentNoEventError, verifyEffectWithGrace, NONCE_ADVANCE_VERIFY_RETRIES, NONCE_ADVANCE_VERIFY_RETRY_INTERVAL_MS, classifyWatcherSilentFastFail, ReviveClientWrapper, TX_KIND_BEST_BLOCK, TX_KIND_HASH, withRetry, REVIVE_ADDRESS_ATTEMPTS, pickVerifyEndpoint, CONTENTHASH_VERIFY_ATTEMPTS, nonceContentionBackoffMs, isNonceContentionAmbiguous, reacquireNonceOnContention, DOTNS_NONCE_CONTENTION_MAX_ATTEMPTS, shouldSkipTextWrite, TX_KIND_SKIPPED, classifyRegistrability, formatUnregistrableReason, decideRegistrabilityOutcome, PHONE_APPROVAL_MS, PHONE_SILENCE_MAX_REARMS, TX_NO_PROGRESS_MS, PhoneSilenceNonRetryableError, DEFAULT_TLD, DEFAULT_MNEMONIC } from "../dist/dotns.js";
+import { Keyring } from "@polkadot/keyring";
 import { BUILT_IN_STACK_IDS, DEFAULT_STACK_ID, describeStackOrigin, readShippedStack, resolveStackSelection, stackSelectionOf } from "../dist/stacks.js";
 import { webUrl } from "@parity/trinity-stack";
 import { captureWarning, noteWarning, withSpan, withDeploySpan, resolveRepo, isExpectedError,
@@ -55,7 +56,8 @@ const STUCK_POOL_MESSAGE = stuckQueueMessage("Pool account 7", STUCK_ADDR, STUCK
 import { merkleizeJS, merkleizeWithStableOrder, merkleizeBackend, merkleizeJSBackend, merkleizeKuboBackend, buildOrderedCar, rebuildOrderedCarFromBytes } from "../dist/merkle.js";
 import { hasIPFS } from "../dist/deploy.js";
 import { classifyFile, classifyFileHeuristic, parseManifest, isVolatilePath, MANIFEST_VERSION, MANIFEST_PATH } from "../dist/manifest.js";
-import { Twox128 } from "@polkadot-api/substrate-bindings";
+import { Twox128, decAnyMetadata, metadata as scaleMetadata } from "@polkadot-api/substrate-bindings";
+import * as zlib from "zlib";
 import { probeChunks, _decodeStorageValue, _resetProbeSession, _bypassMetadataCheckForTest, classifyFinalityGap, probeFinalityGap, getBestBlockNumber } from "../dist/chunk-probe.js";
 import { writeEmbeddedManifestPlaceholder, finaliseEmbeddedManifest } from "../dist/manifest-embed.js";
 import { fetchPreviousManifest, readPersistentLocalManifest, writePersistentLocalManifest, getCacheDir, SIDECAR_FILENAME, normalizeBitswapBytes, fetchManifestFromChain } from "../dist/manifest-fetch.js";
@@ -2387,7 +2389,7 @@ describe("createSessionSigner (vendored)", () => {
   async function makeStubSession(opts = {}) {
     const { seedToAccount } = await import("@parity/product-sdk-keys");
     const subtreeKey = seedToAccount(DEV_PHRASE, "").publicKey;
-    const captured = { signRaw: [], signPayload: [] };
+    const captured = { signRaw: [], signPayload: [], createTransaction: [] };
     return {
       id: `stub-${Math.random()}`,
       getProductSubtree: async () => ({ isErr: () => false, value: subtreeKey }),
@@ -2398,6 +2400,10 @@ describe("createSessionSigner (vendored)", () => {
       signPayload: async (req) => {
         captured.signPayload.push(req);
         return opts.signPayloadResult ?? { isErr: () => false, value: { signature: "0x" + "aa".repeat(64) } };
+      },
+      createTransaction: async (req) => {
+        captured.createTransaction.push(req);
+        return opts.createTransactionResult ?? { isErr: () => false, value: new Uint8Array(64) };
       },
       captured,
     };
@@ -2441,19 +2447,32 @@ describe("createSessionSigner (vendored)", () => {
       ">> FAIL: session signer: signPayload was called while building a tx, which sends the whole chunk calldata as the method field and Android rejects it as message-too-big");
   });
 
-  test("tx creation is wired to createTransaction, never signPayload", () => {
+  test("tx creation is wired to createTransaction, never signPayload", async () => {
     // The assertion above stops at the metadata decode, which throws before the
-    // signer picks a call, so it cannot see a regression past that point. The
-    // choice belongs to the SDK and a payload this suite can build without real
-    // chain metadata never reaches it, so check the wiring directly.
-    const sdk = fs.readFileSync("node_modules/@parity/product-sdk-terminal/dist/index.js", "utf-8");
-    assert.match(sdk, /session\.createTransaction\(/,
-      ">> FAIL: session signer: the SDK no longer calls session.createTransaction, so tx creation moved to a path this guard does not cover");
-    assert.ok(!/session\.signPayload\b/.test(sdk),
-      ">> FAIL: session signer: the SDK calls session.signPayload again, which sends the whole chunk calldata as the method field and Android rejects it as message-too-big");
-    const vendored = fs.readFileSync("src/auth/vendor/sessionSigner.ts", "utf-8");
-    assert.ok(!/signPayload/.test(vendored),
-      ">> FAIL: session signer: the vendored wrapper references signPayload, which is the message-too-big path the SDK migration removed");
+    // signer picks a call, so it cannot see a regression past that point. Drive
+    // the real signer with real chain metadata (host-papp ships a papi metadata
+    // blob) and a nonce + immortal mortality, which is enough to clear every
+    // enhancer without a chain connection, then assert which session method the
+    // SDK actually reached.
+    const { createSessionSigner } = await import("../dist/auth/vendor/index.js");
+    const session = await makeStubSession();
+    const signer = await createSessionSigner(session, { productId: "test", derivationIndex: 0 }, subtreeOptions);
+    const metadata = fs.readFileSync(
+      "node_modules/@novasamatech/host-papp/.papi/metadata/people_lite.scale",
+    );
+    const payload = {
+      ...fakeTxPayload(),
+      context: { ...fakeTxPayload().context, metadata: "0x" + metadata.toString("hex") },
+    };
+
+    await signer(payload, { nonce: 0, mortality: { mortal: false } }, {}, false);
+
+    assert.strictEqual(session.captured.createTransaction.length, 1,
+      `>> FAIL: session signer: tx creation must reach session.createTransaction exactly once, got ${session.captured.createTransaction.length} calls; tx creation moved off the createTransaction path this guard covers`);
+    assert.strictEqual(session.captured.signPayload.length, 0,
+      ">> FAIL: session signer: the SDK called session.signPayload while building a tx, which sends the whole chunk calldata as the method field and Android rejects it as message-too-big");
+    assert.strictEqual(session.captured.signRaw.length, 0,
+      ">> FAIL: session signer: building a tx must not route through signRaw, that is the raw-bytes path, not transaction creation");
   });
 
   test("signBytes routes through signRaw with Bytes tag", async () => {
@@ -6758,6 +6777,71 @@ describe("DotNS.preflight", () => {
     assert.match(error.message, /needs ≥5\.0100 PAS for setContenthash.*Top up the signer's balance/i);
   });
 
+  // -----------------------------------------------------------------
+  // Regression tests for issue #1500: attemptTestnetTopUp's source order.
+  // //Alice (DevAlice) is a testnet-only LAST resort — tried only after
+  // Alice ROOT and //Bob are skipped or fail, and never on a mainnet env.
+  // -----------------------------------------------------------------
+
+  const transferred = [];
+  const stubTopUpInstance = ({ isTestnet, balances }) => {
+    // ensureConnected() reads exactly `connected` (src/dotns.ts:3467), and
+    // attemptTestnetTopUp reads `clientWrapper` — set both so the stub runs
+    // the real method body, not a short-circuit.
+    const d = new DotNS();
+    d.connected = true;
+    d.substrateAddress = "5Recipient";
+    d.clientWrapper = { client: {} };
+    d.isTestnet = async () => isTestnet;
+    d.readFreeBalance = async (addr) => balances.get(addr) ?? 0n;
+    d.submitTransfer = async (_signer, dest, value) => { transferred.push({ dest, value }); };
+    return d;
+  };
+  const ALICE_ROOT = new Keyring({ type: "sr25519" }).addFromUri(DEFAULT_MNEMONIC).address;
+  const BOB = new Keyring({ type: "sr25519" }).addFromUri(`${DEFAULT_MNEMONIC}//Bob`).address;
+  const DEV_ALICE = new Keyring({ type: "sr25519" }).addFromUri(`${DEFAULT_MNEMONIC}//Alice`).address;
+
+  test("top-up source order: Alice ROOT skipped when it is the recipient, //Bob tried next, DevAlice last (#1500)", async () => {
+    // Recipient IS Alice ROOT: the self-transfer guard must skip Alice,
+    // Bob is tried and succeeds — DevAlice is never reached.
+    transferred.length = 0;
+    const d = stubTopUpInstance({
+      isTestnet: true,
+      balances: new Map([[ALICE_ROOT, 1_000n * 10n ** 10n], [BOB, 100n * 10n ** 10n], [DEV_ALICE, 500n * 10n ** 10n]]),
+    });
+    const r = await d.attemptTestnetTopUp(ALICE_ROOT, 1n * 10n ** 10n);
+    assert.ok(r && r.source === "Bob",
+      `>> FAIL: #1500 source order: recipient==Alice ROOT must skip Alice and top up from Bob, got ${r ? `${r.source}/${r.transferred}` : "null"}`);
+    assert.strictEqual(transferred.length, 1);
+    assert.strictEqual(transferred[0].dest, ALICE_ROOT);
+  });
+
+  test("DevAlice is tried only after Alice ROOT and //Bob are both unusable (#1500)", async () => {
+    // Alice ROOT dry (below target+buffer) and Bob IS the recipient (self-guard):
+    // DevAlice must be the one that funds.
+    transferred.length = 0;
+    const d = stubTopUpInstance({
+      isTestnet: true,
+      balances: new Map([[ALICE_ROOT, 0n], [BOB, 1_000n * 10n ** 10n], [DEV_ALICE, 500n * 10n ** 10n]]),
+    });
+    const r = await d.attemptTestnetTopUp(BOB, 1n * 10n ** 10n);
+    assert.ok(r && r.source === "DevAlice",
+      `>> FAIL: #1500 source order: with Alice dry and Bob the recipient, DevAlice must fund, got ${r ? `${r.source}/${r.transferred}` : "null"}`);
+    assert.strictEqual(transferred[0].dest, BOB);
+  });
+
+  test("DevAlice is never tried on a mainnet env, even as last resort (#1500)", async () => {
+    transferred.length = 0;
+    const d = stubTopUpInstance({
+      isTestnet: false,
+      balances: new Map([[ALICE_ROOT, 0n], [BOB, 0n], [DEV_ALICE, 500n * 10n ** 10n]]),
+    });
+    const r = await d.attemptTestnetTopUp("5Recipient", 1n * 10n ** 10n);
+    assert.strictEqual(r, null,
+      ">> FAIL: #1500 mainnet gate: DevAlice must be absent when isTestnet() is false");
+    assert.strictEqual(transferred.length, 0, "no transfer may be attempted off-testnet");
+  });
+
   test("unrelated Payment and bare-0x errors retain their original mechanism", () => {
     assert.strictEqual(
       classifyErrorKind('{"type":"Invalid","value":{"type":"Payment"}}'),
@@ -8626,9 +8710,18 @@ describe.skip("sentry dashboards are cross-project (not pinned to bulletin-deplo
 // 21. VERSION export
 // ---------------------------------------------------------------------------
 describe("VERSION", () => {
-  test("matches package.json version", () => {
-    const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8"));
-    assert.strictEqual(VERSION, pkg.version);
+  test("matches the version the built CLI prints for --version", () => {
+    // Behaviour, not source text: the property is "the shipped CLI reports the
+    // package version", and the CLI's own --version output is the observable.
+    const result = spawnSync(process.execPath, [BIN_PATH, "--version"], {
+      encoding: "utf8",
+      env: { ...process.env, PAD_TELEMETRY: "0", PAD_UPDATE_CHECK: "0" },
+      timeout: 15000,
+    });
+    assert.strictEqual(result.status, 0,
+      `>> FAIL: VERSION: polkadot-app-deploy --version must exit 0.\nActual stderr: ${result.stderr}`);
+    assert.strictEqual(result.stdout.trim(), `polkadot-app-deploy v${VERSION}`,
+      `>> FAIL: VERSION: --version output must be the CLI name plus the exported VERSION constant, got ${JSON.stringify(result.stdout)}`);
   });
 
   test("is a valid semver string", () => {
@@ -13140,7 +13233,7 @@ describe("workflow safety nets (PR #198 follow-up — runaway-job guard)", () =>
     assert.match(job, /^ {4}runs-on:\s*ubuntu-latest$/m,
       "nightly-pr-coverage runs on ubuntu-latest");
     // 17 matrix legs covering 15 distinct scenario names (s1 and s-inc each appear twice).
-    for (const sc of ["s1", "s3", "s7", "s8", "s-inc", "s-inc-roundtrip", "s-inc-portability", "s-inc-asset-rotation", "s-content-only", "s-manifest-env", "s-product-manifest", "s-manifest-pvm", "s-transfer", "s-transfer-subname"]) {
+    for (const sc of ["s1", "s3", "s7", "s8", "s-inc", "s-inc-roundtrip", "s-inc-portability", "s-inc-asset-rotation", "s-content-only", "s-manifest-env", "s-product-manifest", "s-manifest-pvm", "s-transfer", "s-transfer-subname", "s-claim-check", "s-claim"]) {
       assert.match(job, new RegExp(`scenario:\\s*${sc.replace(/-/g, "-")}\\b`),
         `nightly-pr-coverage matrix must include scenario ${sc}`);
     }
@@ -13204,6 +13297,11 @@ describe("workflow safety nets (PR #198 follow-up — runaway-job guard)", () =>
       /scenario:\s*s-store-blocks,\s*signer:\s*pool,\s*merkle:\s*js,\s*poolIndex:\s*14\s*}/,
       ">> FAIL: nightly-pr-coverage: matrix must wire scenario s-store-blocks to signer pool, merkle js, poolIndex 14: --store-blocks and --force-store depend on the pallet, so only a run against the chain shows a runtime change, and an own account keeps its nonces apart from the concurrent legs",
     );
+
+    assert.match(job, /scenario:\s*s-claim-check,\s*signer:\s*direct,\s*merkle:\s*js\s*}/,
+      ">> FAIL: nightly-pr-coverage: s-claim-check must sign with the direct dev signer: --claim-long-term-storage stops without an own signer, and the leg writes nothing, so it needs no pinned pool account");
+    assert.match(job, /scenario:\s*s-claim,\s*signer:\s*direct,\s*merkle:\s*js\s*}/,
+      ">> FAIL: nightly-pr-coverage: s-claim stores with a new account in every run, so it needs no pinned pool account");
 
     // Each new leg's poolIndex must be unique within the whole matrix (#863
     // per-leg nonce isolation) — a collision would reintroduce Alice
@@ -17094,25 +17192,202 @@ describe("assertTxCreator (papi v2 signer at the API boundary)", () => {
 // getExtensionData uses Array.prototype.find), so the capture must agree.
 describe("indexExtensions (papi v3 payload shape)", () => {
   const ext = (id, extra) => ({ id, extra, additionalSigned: "0x" });
+  const pipeline = (order, version = 0) => ({ version, order });
 
   test("a duplicate extension id keeps the first entry, matching papi's own reader", () => {
-    const got = indexExtensions(["CheckGenesis"], [ext("CheckGenesis", "0xaa"), ext("CheckGenesis", "0xbb")]);
+    const got = indexExtensions(pipeline(["CheckGenesis"]), [ext("CheckGenesis", "0xaa"), ext("CheckGenesis", "0xbb")]);
     assert.equal(bytesToHex(got.byIdentifier.CheckGenesis.value), "0xaa",
       ">> FAIL: indexExtensions: a duplicate id kept the last entry, but papi reads the first, so the extrinsic body would not match the bytes that were signed");
   });
 
   test("an ordered extension missing from the payload throws instead of building a short extrinsic", () => {
     assert.throws(
-      () => indexExtensions(["CheckGenesis", "CheckNonce"], [ext("CheckGenesis", "0xaa")]),
+      () => indexExtensions(pipeline(["CheckGenesis", "CheckNonce"]), [ext("CheckGenesis", "0xaa")]),
       /CheckNonce/,
       ">> FAIL: indexExtensions: a missing extension was dropped silently, which assembles an extrinsic the chain will reject with no local diagnostic",
     );
   });
 
   test("the pipeline order is preserved, not the payload's array order", () => {
-    const got = indexExtensions(["CheckNonce", "CheckGenesis"], [ext("CheckGenesis", "0xaa"), ext("CheckNonce", "0xbb")]);
+    const got = indexExtensions(pipeline(["CheckNonce", "CheckGenesis"]), [ext("CheckGenesis", "0xaa"), ext("CheckNonce", "0xbb")]);
     assert.deepEqual(got.order, ["CheckNonce", "CheckGenesis"],
       ">> FAIL: indexExtensions: the payload's array order leaked into the pipeline order, which decides the byte order of the extrinsic body");
+  });
+
+  test("the pipeline's version byte is carried into the indexed values", () => {
+    const got = indexExtensions(pipeline(["CheckGenesis"], 1), [ext("CheckGenesis", "0xaa")]);
+    assert.equal(got.version, 1,
+      ">> FAIL: indexExtensions: the pipeline version was dropped, so buildV5GeneralExtrinsic would default to version 0 and the chain would decode the body against the wrong extension list");
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Regression tests for #1742: the personhood V5 General extrinsic must be
+// assembled from the extension pipeline that CONTAINS the proof-carrying
+// extension (AsPgas on Asset Hub, AsPerson on People), and the extrinsic's
+// version byte must name that same pipeline. Reading version 0's list drops
+// the proof extension from the body — the chain then sees an extrinsic with no
+// proof. These tests run against the real paseo-next-v2 People metadata
+// fixture (v0 has 11 extensions, v1 has 23 and contains AsPerson), plus a
+// synthetic Asset-Hub-shaped metadata built by splicing an AsPgas entry into
+// the v1 pipeline of the same fixture.
+// ---------------------------------------------------------------------------
+
+const PEOPLE_METADATA = zlib.gunzipSync(fs.readFileSync("test/fixtures/people-paseo-next-v2-metadata-v16.scale.gz"));
+
+// Build a synthetic Asset-Hub-shaped metadata: the People fixture's v1
+// pipeline gains an AsPgas entry (same type shape as AsPerson) at position 3,
+// right after AsPerson. v0 is left untouched, so AsPgas exists ONLY in v1 —
+// exactly the Asset Hub layout from the issue.
+function metadataWithAsPgas() {
+  const decoded = decAnyMetadata(PEOPLE_METADATA);
+  const extrinsic = decoded.metadata.value.extrinsic;
+  const asPerson = extrinsic.signedExtensions.find((e) => e.identifier === "AsPerson");
+  const asPgasIndex = extrinsic.signedExtensions.length;
+  extrinsic.signedExtensions.push({
+    identifier: "AsPgas",
+    type: asPerson.type,
+    additionalSigned: asPerson.additionalSigned,
+  });
+  const v1 = extrinsic.signedExtensionsByVersion.find(([version]) => version === 1);
+  v1[1].splice(3, 0, asPgasIndex);
+  return scaleMetadata.enc(decoded);
+}
+
+const AH_METADATA = metadataWithAsPgas();
+
+// A papi-v3-payload-shaped extension list covering every identifier of the
+// given pipeline, with a recognizable extra-bytes marker per identifier.
+function payloadExtensionsFor(pipeline, marker = (id) => `0x${Buffer.from(id).toString("hex")}`) {
+  return pipeline.order.map((id) => ({ id, extra: marker(id), additionalSigned: "0x" }));
+}
+
+describe("readExtensionPipelines / pickExtensionPipeline / readExtensionOrder (#1742)", () => {
+  test("the real People metadata publishes two pipelines; v1 contains AsPerson, v0 does not", async () => {
+    const pipelines = await readExtensionPipelines(PEOPLE_METADATA);
+    assert.deepEqual(pipelines.map((p) => p.version), [0, 1],
+      ">> FAIL: readExtensionPipelines: expected the fixture's two pipelines (v0, v1)");
+    const v0 = pipelines.find((p) => p.version === 0);
+    const v1 = pipelines.find((p) => p.version === 1);
+    assert.ok(!v0.order.includes("AsPerson"), "fixture assumption: AsPerson must NOT be in v0");
+    assert.ok(v1.order.includes("AsPerson"), "fixture assumption: AsPerson must be in v1");
+  });
+
+  test("readExtensionOrder(people, 'AsPerson') returns version 1's list, not version 0's", async () => {
+    const pipeline = await readExtensionOrder(PEOPLE_METADATA, "AsPerson");
+    assert.equal(pipeline.version, 1,
+      ">> FAIL: readExtensionOrder: returned version 0 for AsPerson, so the assembled extrinsic would carry version byte 0 and drop AsPerson from the body (#1742)");
+    assert.ok(pipeline.order.includes("AsPerson"));
+    assert.ok(!pipeline.order.includes("AsPgas"));
+  });
+
+  test("readExtensionOrder(people, 'AsPgas') throws loudly — no published pipeline contains it", async () => {
+    await assert.rejects(
+      () => readExtensionOrder(PEOPLE_METADATA, "AsPgas"),
+      /no transaction-extension pipeline contains 'AsPgas'/,
+      ">> FAIL: readExtensionOrder: a required extension missing from every pipeline must throw, not silently assemble an extrinsic without it",
+    );
+  });
+
+  test("readExtensionOrder(synthetic AH, 'AsPgas') returns version 1's list containing AsPgas", async () => {
+    const pipeline = await readExtensionOrder(AH_METADATA, "AsPgas");
+    assert.equal(pipeline.version, 1);
+    assert.ok(pipeline.order.includes("AsPgas"));
+    const v0 = (await readExtensionPipelines(AH_METADATA)).find((p) => p.version === 0);
+    assert.ok(!v0.order.includes("AsPgas"), "fixture assumption: synthetic v0 must not contain AsPgas");
+  });
+
+  test("pickExtensionPipeline throws when no pipeline contains the identifier", () => {
+    assert.throws(
+      () => pickExtensionPipeline([{ version: 0, order: ["CheckNonce"] }], "AsPgas"),
+      /no transaction-extension pipeline contains 'AsPgas'/,
+    );
+  });
+});
+
+describe("buildV5GeneralExtrinsic carries the containing pipeline's version byte (#1742)", () => {
+  const CALL = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+
+  test("AsPerson on People: version byte is 1 and the AsPerson extra bytes are in the body", async () => {
+    const pipeline = await readExtensionOrder(PEOPLE_METADATA, "AsPerson");
+    const asPersonExtra = "0x" + "ab".repeat(96); // 96-byte proof-shaped marker
+    const payload = pipeline.order.map((id) => ({
+      id,
+      extra: id === "AsPerson" ? asPersonExtra : `0x${Buffer.from(id).toString("hex")}`,
+      additionalSigned: "0x",
+    }));
+    const extensions = indexExtensions(pipeline, payload);
+    const extrinsic = buildV5GeneralExtrinsic(CALL, extensions);
+    // Wire shape: compactLen || 0x45 || extVersion || explicit... || call.
+    // Decode the compact length prefix properly (1- or 2-byte form here).
+    const prefix = (extrinsic[0] & 0b11) === 0b01 ? 2 : 1;
+    const bodyLen = prefix === 1 ? extrinsic[0] >> 2 : (((extrinsic[1] << 8) | extrinsic[0]) >> 2);
+    assert.equal(extrinsic.length, prefix + bodyLen);
+    const body = extrinsic.subarray(prefix);
+    assert.equal(body[0], 0x45, "first body byte must be 0x45 (V5 General)");
+    assert.equal(body[1], 1,
+      ">> FAIL: buildV5GeneralExtrinsic: the version byte is not 1, so the chain decodes the body against pipeline v0 and AsPerson is not where the runtime expects it (#1742)");
+    const marker = Buffer.from(asPersonExtra.slice(2), "hex");
+    assert.ok(Buffer.from(body).includes(marker),
+      ">> FAIL: buildV5GeneralExtrinsic: the AsPerson extra bytes are absent from the extrinsic body — the proof was dropped (#1742)");
+    assert.ok(Buffer.from(body.subarray(body.length - CALL.length)).equals(Buffer.from(CALL)),
+      "call bytes must be the tail of the body");
+  });
+
+  test("AsPgas on synthetic Asset Hub: version byte is 1 and the AsPgas extra bytes are in the body", async () => {
+    const pipeline = await readExtensionOrder(AH_METADATA, "AsPgas");
+    const asPgasExtra = "0x" + "cd".repeat(1595); // the 1595-byte proof size from the issue's live capture
+    const payload = pipeline.order.map((id) => ({
+      id,
+      extra: id === "AsPgas" ? asPgasExtra : `0x${Buffer.from(id).toString("hex")}`,
+      additionalSigned: "0x",
+    }));
+    const extensions = indexExtensions(pipeline, payload);
+    const extrinsic = buildV5GeneralExtrinsic(CALL, extensions);
+    // Body is > 63 bytes, so the length prefix is 2-byte compact.
+    const prefix = (extrinsic[0] & 0b11) === 0b01 ? 2 : 1;
+    const bodyLen = prefix === 1 ? extrinsic[0] >> 2 : (((extrinsic[1] << 8) | extrinsic[0]) >> 2);
+    assert.equal(extrinsic.length, prefix + bodyLen);
+    const body = extrinsic.subarray(prefix);
+    assert.equal(body[0], 0x45, "first body byte must be 0x45 (V5 General)");
+    assert.equal(body[1], 1,
+      ">> FAIL: buildV5GeneralExtrinsic: the version byte is not 1 for the AsPgas pipeline, so the chain decodes against v0 and drops the proof (#1742)");
+    const marker = Buffer.from(asPgasExtra.slice(2), "hex");
+    assert.ok(Buffer.from(body).includes(marker),
+      ">> FAIL: buildV5GeneralExtrinsic: the 1595-byte AsPgas extra is absent from the extrinsic body — the proof was dropped (#1742)");
+  });
+
+  test("an explicit version argument still overrides the pipeline default", async () => {
+    const pipeline = await readExtensionOrder(PEOPLE_METADATA, "AsPerson");
+    const extensions = indexExtensions(pipeline, payloadExtensionsFor(pipeline));
+    const extrinsic = buildV5GeneralExtrinsic(CALL, extensions, 0);
+    const prefix = (extrinsic[0] & 0b11) === 0b01 ? 2 : 1;
+    assert.equal(extrinsic[prefix + 1], 0, "explicit extensionVersion must win over extensions.version");
+  });
+});
+
+describe("extensionValuesFromPayload keys the pipeline on the required identifier (#1742)", () => {
+  test("the same metadata resolves to the AsPerson pipeline for 'AsPerson' and throws for 'AsPgas'", async () => {
+    const payload = (id) => ({
+      context: { metadata: bytesToHex(PEOPLE_METADATA) },
+      extensions: payloadExtensionsFor({ order: ["CheckNonce"] }).map(() => ({ id: "CheckNonce", extra: "0x01", additionalSigned: "0x" })),
+    });
+    // The payload's extension list must cover the whole chosen pipeline, so
+    // build it from the pipeline the function will pick.
+    const pipeline = await readExtensionOrder(PEOPLE_METADATA, "AsPerson");
+    const full = {
+      context: { metadata: bytesToHex(PEOPLE_METADATA) },
+      extensions: payloadExtensionsFor(pipeline),
+    };
+    const values = await extensionValuesFromPayload(full, "AsPerson");
+    assert.equal(values.version, 1,
+      ">> FAIL: extensionValuesFromPayload: resolved the wrong pipeline version for AsPerson (#1742)");
+    assert.ok(values.order.includes("AsPerson"));
+    await assert.rejects(
+      () => extensionValuesFromPayload(payload("AsPgas"), "AsPgas"),
+      /no transaction-extension pipeline contains 'AsPgas'/,
+    );
   });
 });
 
@@ -20044,12 +20319,13 @@ function buildClaimPgasApis({
   ],
   ringRoots = [{ revision: 5, root: new Uint8Array(32) }],
   nowMs = 1_716_000_000_000n,
+  create = async () => new Uint8Array([0x01, 0x02, 0x03]),
 } = {}) {
-  // Minimal mock tx. No claimPgas unit test reaches the extension capture, which
-  // needs the real enhancer chain and SCALE metadata; the E2E on Alice covers it.
+  // Minimal mock tx. Unless a test passes `create`, no claimPgas unit test reaches
+  // the extension capture, which needs the real enhancer chain and SCALE metadata.
   const mockTx = {
     getEncodedData: async () => new Uint8Array([0x01, 0x02, 0x03]),
-    create: async () => new Uint8Array([0x01, 0x02, 0x03]),
+    create,
   };
 
   const ahUnsafeApi = {
@@ -20119,6 +20395,24 @@ describe("claimPgas (mock APIs)", () => {
   const buildRingProof = async () => ({
     proof: new Uint8Array(785),
     alias: new Uint8Array(32),
+  });
+
+  test("capture supplies the pipeline extensions papi cannot build itself (#1838)", async () => {
+    // The real enhancer chain over a payload that carries no extensions, as papi
+    // hands it: VerifyMultiSignature is in the Asset Hub pipeline and papi cannot
+    // encode it without a value, so capture pass 1 would throw before the proof.
+    const payload = {
+      version: 1, signer: null, callData: "0x0102", extensions: [], txExtVersion: null,
+      context: { metadata: bytesToHex(AH_METADATA), token: null, bestBlockHeight: 0, bestBlockHash: `0x${"00".repeat(32)}`, genesisHash: `0x${"00".repeat(32)}` },
+    };
+    const { ahUnsafeApi, peopleUnsafeApi, ahClient } = buildClaimPgasApis({
+      create: async (creator, options) => creator(payload, options, {}, false),
+    });
+    await assert.rejects(
+      claimPgas({ peopleUnsafeApi, ahUnsafeApi, ahClient, target: MOCK_ALICE, memberKey: MOCK_MEMBER_KEY, buildRingProof: async () => ({ proof: new Uint8Array(1), alias: new Uint8Array(32) }) }),
+      (err) => /ring proof must be/.test(err.message),
+      ">> FAIL: claim-pgas: capture pass 1 did not reach the ring proof, so an extension of the pipeline is missing from what papi and the options supply",
+    );
   });
 
   test("throws PgasAssetNotCreated when PGAS asset does not exist", async () => {
@@ -24481,34 +24775,67 @@ describe("AliasAccounts migration safety — constants and symbol renames (indiv
     );
   });
 
-  // Document the 300s constraint as a test (§3.3)
-  test("§3.3: proof_valid_at comment documents ProofValidityWindow=300s in bind-paid-alias source", async () => {
-    const { readFileSync } = await import("node:fs");
-    const srcPath = new URL("../src/personhood/bind-paid-alias.ts", import.meta.url).pathname;
-    let src;
-    try {
-      src = readFileSync(srcPath, "utf8");
-    } catch {
-      // In CI, src/ may not be present (only dist/). Skip gracefully.
-      return;
-    }
-    assert.ok(src.includes("300"),
-      ">> FAIL: §3.3: bind-paid-alias.ts must contain a comment referencing the 300s ProofValidityWindow for future reader awareness");
-    assert.ok(src.includes("ProofValidityWindow") || src.includes("proof_valid_at"),
-      ">> FAIL: §3.3: bind-paid-alias.ts must reference proof_valid_at or ProofValidityWindow near the timestamp read");
+  // §3.3 is a freshness rule, not just documentation: proof_valid_at must be
+  // read from the chain on every attempt, because the chain rejects a proof
+  // older than ProofValidityWindow (300s). Assert that behaviour directly by
+  // moving Timestamp.Now between calls and watching the submitted arg follow.
+  test("§3.3: bind reads proof_valid_at fresh from Timestamp.Now on every call (never cached across the 300s window)", async () => {
+    const { ahUnsafeApi, peopleUnsafeApi, capturedTxArgs } = buildPaidAliasApis();
+    let nowMs = 1_748_600_000_000n;
+    ahUnsafeApi.query.Timestamp.Now.getValue = async () => nowMs;
+    const ctx = hexToBytes(MOCK_CONTEXT_HEX);
+    const ringProof = async () => ({ proof: MOCK_PROOF_BYTES, alias: new Uint8Array(32).fill(0x77) });
+    const run = () => bindPaidAliasToAccount({
+      peopleUnsafeApi, ahUnsafeApi, account: MOCK_ALICE, memberKey: MOCK_MEMBER_KEY,
+      contextBytes: ctx, signCall: makeSigner(), buildRingProof: ringProof,
+    });
+
+    await run();
+    nowMs = 1_748_600_123_000n;
+    await run();
+
+    assert.equal(capturedTxArgs.length, 2, ">> FAIL: §3.3 bind: expected two submissions");
+    assert.equal(capturedTxArgs[0].proof_valid_at, 1_748_600_000n,
+      ">> FAIL: §3.3 bind: the first proof_valid_at must be the first Timestamp.Now read in seconds");
+    assert.equal(capturedTxArgs[1].proof_valid_at, 1_748_600_123n,
+      ">> FAIL: §3.3 bind: the second proof_valid_at must track the NEW Timestamp.Now — a cached value would go stale past ProofValidityWindow (300s) and the chain would reject it");
   });
 
-  test("§3.3: proof_valid_at comment documents ProofValidityWindow=300s in reprove.ts source", async () => {
-    const { readFileSync } = await import("node:fs");
-    const srcPath = new URL("../src/personhood/reprove.ts", import.meta.url).pathname;
-    let src;
-    try {
-      src = readFileSync(srcPath, "utf8");
-    } catch {
-      return;
-    }
-    assert.ok(src.includes("300"),
-      ">> FAIL: §3.3: reprove.ts must contain a comment referencing the 300s ProofValidityWindow");
+  test("§3.3: reprove reads proof_valid_at fresh from Timestamp.Now on every call (never cached across the 300s window)", async () => {
+    const { ahUnsafeApi, peopleUnsafeApi } = buildReproveApis();
+    const captured = [];
+    ahUnsafeApi.tx.AliasAccounts.reprove_alias_account = (args) => {
+      captured.push(args);
+      return {
+        createSubmitAndWatch: () => ({
+          subscribe: ({ next }) => {
+            Promise.resolve().then(() => {
+              next({ type: "broadcasted" });
+              next({ type: "inBestBlock", ok: true, block: { hash: "0xdeadbeef" } });
+              next({ type: "finalized", ok: true, block: { hash: "0xdeadbeef" } });
+            });
+            return { unsubscribe: () => {} };
+          },
+        }),
+      };
+    };
+    let nowMs = 1_748_600_000_000n;
+    ahUnsafeApi.query.Timestamp.Now.getValue = async () => nowMs;
+    const run = () => reproveAliasToAccount({
+      peopleUnsafeApi, ahUnsafeApi, account: MOCK_ALICE, memberKey: MOCK_MEMBER_KEY,
+      signCall: makeSigner(),
+      buildRingProof: async () => ({ proof: MOCK_PROOF_BYTES, alias: hexToBytes(MOCK_ALIAS_HEX) }),
+    });
+
+    await run();
+    nowMs = 1_748_600_123_000n;
+    await run();
+
+    assert.equal(captured.length, 2, ">> FAIL: §3.3 reprove: expected two submissions");
+    assert.equal(captured[0].proof_valid_at, 1_748_600_000n,
+      ">> FAIL: §3.3 reprove: the first proof_valid_at must be the first Timestamp.Now read in seconds");
+    assert.equal(captured[1].proof_valid_at, 1_748_600_123n,
+      ">> FAIL: §3.3 reprove: the second proof_valid_at must track the NEW Timestamp.Now — a cached value would go stale past ProofValidityWindow (300s) and the chain would reject it");
   });
 });
 
@@ -24969,37 +25296,86 @@ describe("chain prerequisite probes (§6)", () => {
     });
   });
 
-  // Integration: structural check that runBootstrap calls prereqs BEFORE deploy
-  // steps. A full runtime integration test would need to construct the entire
-  // probeBootstrapState chain-read API surface — which is exhaustively covered
-  // by the existing buildBootstrapTestApis builder elsewhere in this file. The
-  // source-grep below is cheaper and tighter against the actual invariant.
-  describe("runBootstrap: structural ordering — probes precede deploy steps", () => {
-    test("bootstrap.ts source calls runChainPrereqProbes BEFORE bindPersonalIdToAccount / claimPgas / bindPaidAliasToAccount", () => {
-      const srcPath = new URL("../src/personhood/bootstrap.ts", import.meta.url);
-      const src = fs.readFileSync(srcPath, "utf8");
-      const probeIdx = src.indexOf("runChainPrereqProbes(ahUnsafeApi");
-      assert.ok(probeIdx >= 0,
-        ">> FAIL: runChainPrereqProbes call site not found in bootstrap.ts (§6 wiring missing)");
-      for (const fn of ["bindPersonalIdToAccount", "claimPgas", "bindPaidAliasToAccount"]) {
-        const callIdx = src.indexOf(`${fn}(`);
-        if (callIdx < 0) continue; // skip if the function isn't called from runBootstrap
-        assert.ok(probeIdx < callIdx,
-          `>> FAIL: §6 wiring: runChainPrereqProbes must be called before ${fn} in bootstrap.ts (probe at ${probeIdx}, ${fn} at ${callIdx})`);
+  // runBootstrap's ordering is observable through its _testApis seam: every
+  // injectable step is recorded in call order, so "probes precede the deploy
+  // steps" and "a completed bootstrap skips the probes" are both asserted by
+  // running the real orchestrator rather than by reading its text.
+  describe("runBootstrap: ordering — probes precede deploy steps", () => {
+    /**
+     * Records the order in which runBootstrap invokes its injected steps, and
+     * supplies chain reads that put the account at a chosen bootstrap state.
+     */
+    function recordingApis({ personalIdBound = false, aliasBound = false } = {}) {
+      const order = [];
+      const step = (name) => async () => { order.push(name); };
+      const peopleUnsafeApi = {
+        query: {
+          Members: { Members: { getValue: async () => ({ type: "Included" }) } },
+          People: {
+            Keys: { getValue: async () => 42n },
+            AccountToPersonalId: { getValue: async () => (personalIdBound ? 1n : undefined) },
+          },
+        },
+      };
+      const ahUnsafeApi = {
+        query: {
+          Assets: { Account: { getValue: async () => ({ balance: 1_000_000n }) } },
+          AliasAccounts: {
+            AliasFee: { getValue: async () => 100n },
+            AccountToAlias: {
+              getValue: async () => (aliasBound ? { revision: 1, ca: { context: MOCK_CONTEXT_HEX } } : undefined),
+            },
+          },
+        },
+      };
+      const noop = { destroy: () => {} };
+      return {
+        order,
+        testApis: {
+          ahUnsafeApi,
+          peopleUnsafeApi,
+          ahClient: noop,
+          peopleClient: noop,
+          bindPersonalIdToAccount: step("bind-personal-id"),
+          claimPgas: step("claim-pgas"),
+          bindPaidAliasToAccount: step("bind-paid-alias"),
+          runChainPrereqProbes: step("probes"),
+        },
+      };
+    }
+
+    test("runChainPrereqProbes runs BEFORE bindPersonalIdToAccount / claimPgas / bindPaidAliasToAccount", async () => {
+      const { order, testApis } = recordingApis();
+      await runBootstrap({
+        mnemonic: "bottom drive obey lake curtain smoke basket hold race lonely fit walk",
+        requireRecognized: false,
+        _testApis: testApis,
+      });
+
+      assert.strictEqual(order[0], "probes",
+        `>> FAIL: §6 wiring: runChainPrereqProbes must run first, before any deploy step — observed order ${JSON.stringify(order)}`);
+      for (const fn of ["bind-personal-id", "claim-pgas", "bind-paid-alias"]) {
+        const idx = order.indexOf(fn);
+        if (idx < 0) continue; // this run's state never needed that step
+        assert.ok(order.indexOf("probes") < idx,
+          `>> FAIL: §6 wiring: runChainPrereqProbes must be called before ${fn} — observed order ${JSON.stringify(order)}`);
       }
     });
 
-    test("bootstrap.ts gates the probe call on nextBootstrapAction !== null (no-op skip path)", () => {
-      const srcPath = new URL("../src/personhood/bootstrap.ts", import.meta.url);
-      const src = fs.readFileSync(srcPath, "utf8");
-      // The probe-call block should be inside an `if (nextBootstrapAction(...)` gate.
-      const probeIdx = src.indexOf("runChainPrereqProbes(ahUnsafeApi");
-      assert.ok(probeIdx >= 0, ">> FAIL: probe call site missing");
-      const ctx = src.slice(Math.max(0, probeIdx - 400), probeIdx);
-      assert.match(ctx, /nextBootstrapAction\s*\(.*\)\s*!==\s*null/,
-        ">> FAIL: §6 no-op skip: probe call must be guarded by 'nextBootstrapAction(...) !== null' so completed bootstraps skip probes");
-    });
+    test("a completed bootstrap skips the probes (nextBootstrapAction === null)", async () => {
+      // All three steps already done → nextBootstrapAction returns null and the
+      // orchestrator must not pay the probe RPCs.
+      const { order, testApis } = recordingApis({ personalIdBound: true, aliasBound: true });
 
+      await runBootstrap({
+        mnemonic: "bottom drive obey lake curtain smoke basket hold race lonely fit walk",
+        requireRecognized: false,
+        _testApis: testApis,
+      });
+
+      assert.deepEqual(order, [],
+        `>> FAIL: §6 no-op skip: a completed bootstrap must skip the probes and every deploy step — observed ${JSON.stringify(order)}`);
+    });
   });
 });
 
@@ -26266,15 +26642,58 @@ describe("human-first phone signing", () => {
       "owned-name plan must be [Link content] >> FAIL: human-first phone signing: wrong step plan for owned-name");
   });
 
-  test("core src/dotns.ts and src/deploy.ts contain no readline or process.stdin reference", () => {
+  test("core (dotns.ts, deploy.ts) never creates a readline interface (poisoned createInterface + source guards)", async () => {
+    // Human-first phone signing: the core library must never prompt. The gate
+    // belongs to the CLI (bin/polkadot-app-deploy); core only calls the hook it is
+    // given. Assert that by poisoning readline.createInterface and then driving
+    // the real phone gate: a prompt would throw out of the poisoned call.
+    const { createRequire } = await import("node:module");
+    const require = createRequire(import.meta.url);
+    const readline = require("node:readline");
+    const original = readline.createInterface;
+    let created = 0;
+    readline.createInterface = () => {
+      created++;
+      throw new Error("CORE CREATED A READLINE INTERFACE");
+    };
+    try {
+      // Transfer mode: the gate must be a no-op and must not prompt.
+      const transfer = new DotNS();
+      transfer._usesExternalSigner = true;
+      transfer._isPhoneSigner = false;
+      transfer._phoneSignatureTotal = 1;
+      transfer._phoneSignatureAttempts = new Map();
+      await transfer._awaitPhoneReady("Commitment");
+
+      // Genuine phone signer: the injected hook fires, core itself never prompts.
+      const phone = new DotNS();
+      phone._usesExternalSigner = true;
+      phone._isPhoneSigner = true;
+      phone._phoneSignatureTotal = 1;
+      phone._phoneSignatureAttempts = new Map();
+      let gateCalls = 0;
+      phone._confirmPhoneReady = async () => { gateCalls++; };
+      await phone._awaitPhoneReady("Link content");
+
+      assert.strictEqual(gateCalls, 1,
+        ">> FAIL: human-first phone signing: the phone gate must fire exactly once for a phone signer; the core module never prompted, so the hook is the only gate");
+    } finally {
+      readline.createInterface = original;
+    }
+    assert.strictEqual(created, 0,
+      ">> FAIL: human-first phone signing: core (dotns.ts/deploy.ts) created a readline interface; prompting belongs to the CLI, not the library");
+
+    // Source guards, kept beside the behaviour check: the property is "the core
+    // modules must not import or call readline / touch process.stdin", a
+    // negative import/usage ban that no runtime call can observe (the poisoned
+    // call above only covers the _awaitPhoneReady path, and deploy() cannot be
+    // driven offline), so the text check stays, with this reason.
     const dotnsSource = fs.readFileSync("src/dotns.ts", "utf8");
     const deploySource = fs.readFileSync("src/deploy.ts", "utf8");
-    // Allow process.stdin.isTTY in dotns.ts (used for fail-fast TTY detection, not stdin blocking).
-    // Disallow any readline import or direct process.stdin usage.
     assert.doesNotMatch(dotnsSource, /^import.*readline/m,
       "src/dotns.ts must not import readline >> FAIL: human-first phone signing: readline import found in dotns.ts");
-    // Check for real usage (import + createInterface call), not the bare word —
-    // an explanatory comment may legitimately mention "readline".
+    assert.doesNotMatch(dotnsSource, /\breadline\.createInterface\b/,
+      "src/dotns.ts must not call readline.createInterface >> FAIL: human-first phone signing: readline usage found in dotns.ts");
     assert.doesNotMatch(deploySource, /^import.*readline/m,
       "src/deploy.ts must not import readline >> FAIL: human-first phone signing: readline import found in deploy.ts");
     assert.doesNotMatch(deploySource, /\breadline\.createInterface\b/,
@@ -26334,15 +26753,74 @@ describe("human-first phone signing", () => {
       `onPhoneSigningRequired must fire once for a phone signer — got ${onPhoneSigningRequiredCalls} >> FAIL: #50 transfer-mode phone gate: onPhoneSigningRequired not fired for phone signer`);
   });
 
-  test("deploy.ts passes phoneSigner=true to ownerDotns.connect and phoneSigner=phoneSignerActive to dotns.connect", () => {
-    // Structural guard: deploy.ts must wire the explicit phoneSigner flag at both
-    // DotNS connect call sites so the gate state is driven by isPhoneSignerActive,
-    // not the transfer-mode-conflating _usesExternalSigner. Fixes #50.
+  test("deploy.ts passes phoneSigner=true to ownerDotns.connect and phoneSigner=phoneSignerActive to dotns.connect", async () => {
+    // Behaviour, not source text: the property is "the gate state a DotNS
+    // connection ends up with is driven by isPhoneSignerActive, not the
+    // transfer-mode-conflating _usesExternalSigner" (#50). Two halves:
+    //  (a) isPhoneSignerActive, the exact predicate deploy.ts feeds the
+    //      phoneSigner option with, distinguishes phone from transfer/local.
+    //  (b) DotNS.connect applies options.phoneSigner to _isPhoneSigner, which
+    //      _awaitPhoneReady gates on (asserted by the tests above), so the
+    //      flag really reaches the gate. connect() is driven against a fake
+    //      chain that reports the stack's own genesis hash, so it passes the
+    //      genesis check and fails later at the unreachable ReviveApi.address
+    //      read, after the phoneSigner option has been applied.
+    // Wiring guard, kept as a source check beside the behaviour checks below: both
+    // connect call sites sit past a live Bulletin upload and AssetHub preflight, so
+    // deploy() cannot reach them offline. The behaviour checks prove what the flag
+    // does; only this proves deploy.ts passes it.
     const deploySource = fs.readFileSync("src/deploy.ts", "utf8");
     assert.match(deploySource, /phoneSigner:\s*true/,
-      "deploy.ts must pass phoneSigner: true to ownerDotns.connect >> FAIL: #50 transfer-mode phone gate: phoneSigner:true missing from ownerDotns.connect");
+      ">> FAIL: #50 transfer-mode phone gate: phoneSigner:true missing from ownerDotns.connect");
     assert.match(deploySource, /phoneSigner:\s*phoneSignerActive/,
-      "deploy.ts must pass phoneSigner: phoneSignerActive to dotns.connect >> FAIL: #50 transfer-mode phone gate: phoneSigner:phoneSignerActive missing from dotns.connect");
+      ">> FAIL: #50 transfer-mode phone gate: phoneSigner:phoneSignerActive missing from dotns.connect");
+
+    assert.strictEqual(isPhoneSignerActive({ signer: { mock: true }, signerAddress: "5Signer" }), true,
+      ">> FAIL: #50: a phone signer (signer + signerAddress, no transferTo/localSigner) must be phone-active");
+    assert.strictEqual(isPhoneSignerActive({ signer: { mock: true }, signerAddress: "5Worker", transferTo: "0xbe74" }), false,
+      ">> FAIL: #50: transfer mode (transferTo set) must NOT be phone-active, the local worker signs in-process");
+    assert.strictEqual(isPhoneSignerActive({ signer: { mock: true }, signerAddress: "5Local", localSigner: true }), false,
+      ">> FAIL: #50: a localSigner must NOT be phone-active");
+
+    const shipped = readShippedStack("preview");
+    const fake = await startFakeChain(shipped.chains.AssetHub.genesisHash);
+    // connect() takes the network from a stack object, not a stack source, so
+    // pass the stack's values directly.
+    const base = {
+      contracts: shipped.contracts,
+      tld: shipped.tld,
+      network: shipped.network,
+      assetHubEndpoints: [fake.url],
+      environmentId: shipped.id,
+      autoAccountMapping: false,
+      signer: async () => ({}),
+      signerAddress: "5Signer",
+    };
+    try {
+      // A valid H160 signerAddress makes getEvmAddress return it without a
+      // chain read; nativeToEthRatio short-circuits the constants read; and
+      // the fake chain answers the genesis check, so connect() runs past the
+      // phoneSigner assignment and fails only at the first dry-run: the
+      // cleanest offline way to observe the applied state.
+      const H160 = "0x1111111111111111111111111111111111111111";
+      const phone = new DotNS();
+      const phoneConnect = rejectAfterTimeout(phone.connect({ ...base, signerAddress: H160, phoneSigner: true, nativeToEthRatio: 1n }), 10_000,
+        ">> FAIL: #50: connect with phoneSigner:true did not reach the chain reads");
+      await assert.rejects(() => phoneConnect, () => true);
+      assert.strictEqual(phone._isPhoneSigner, true,
+        ">> FAIL: #50: DotNS.connect must apply phoneSigner:true to _isPhoneSigner (the owner-path connect passes true)");
+      phone.disconnect();
+
+      const transfer = new DotNS();
+      const transferConnect = rejectAfterTimeout(transfer.connect({ ...base, signerAddress: H160, phoneSigner: false, nativeToEthRatio: 1n }), 10_000,
+        ">> FAIL: #50: connect with phoneSigner:false did not reach the chain reads");
+      await assert.rejects(() => transferConnect, () => true);
+      assert.strictEqual(transfer._isPhoneSigner, false,
+        ">> FAIL: #50: DotNS.connect must apply phoneSigner:false to _isPhoneSigner (the transfer-mode connect passes phoneSignerActive, false here)");
+      transfer.disconnect();
+    } finally {
+      await fake.close();
+    }
   });
 });
 
@@ -26972,7 +27450,7 @@ describe("GRANDPA finality re-upload loop has connection-error recovery (#946)",
 //   chooseSignerInput Layer-3 isolation   → no session + no --suri → "pool" (no adapter)
 // ---------------------------------------------------------------------------
 import { resolveStorageSigner } from "../dist/deploy-actors.js";
-import { chooseSignerInput, formatStorageSignerLine, formatTransferModeDotnsLine, formatTransferModeStorageSignerLine, describeSlotFallbackReason, resolveEffectiveMnemonic, mnemonicConflictNotice, shouldPublishManifest, nonInteractivePhoneConfirmationError, pickPostDeployBannerText, resolveProductSigner, isPoolFallbackAllowed, assertPoolFallbackAllowed } from "../dist/deploy.js";
+import { chooseSignerInput, formatStorageSignerLine, formatTransferModeDotnsLine, formatTransferModeStorageSignerLine, describeSlotFallbackReason, resolveEffectiveMnemonic, mnemonicConflictNotice, shouldPublishManifest, nonInteractivePhoneConfirmationError, pickPostDeployBannerText, resolveProductSigner, isPoolFallbackAllowed, assertPoolFallbackAllowed, isPhoneSignerActive } from "../dist/deploy.js";
 import { deriveProductSigner } from "../dist/product-account.js";
 import { BulletinSlotAuthError as BulletinSlotAuthErrorForReasonTest } from "../dist/storage-signer.js";
 

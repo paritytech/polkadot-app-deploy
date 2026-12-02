@@ -14,7 +14,7 @@ import {
   hexToBytes,
   toHex,
 } from "./encoding.js";
-import { captureExtensions, type CapturedExtensions } from "./capture.js";
+import { AS_PGAS_IDENTIFIER, captureExtensions, NEUTRAL_CUSTOM_EXTENSIONS, type CapturedExtensions } from "./capture.js";
 import {
   PEOPLE_MEMBER_IDENTIFIER_HEX,
   PGAS_ASSET_ID,
@@ -479,6 +479,9 @@ const defaultValidateWithCommitment: ValidateWithCommitment = (
   return fn(ringExponent, proof, commitment, context, message);
 };
 
+// The capture reads the metadata pipeline that contains AS_PGAS_IDENTIFIER
+// (version 1 on Asset Hub, not version 0) and the assembled extrinsic carries
+// that pipeline's version byte (#1742).
 const capturePass = async (
   innerTx: ClaimPgasTx,
   asPgasValue: unknown,
@@ -487,15 +490,20 @@ const capturePass = async (
   // metadata) arrives here untyped, so callers would lose `kind`.
   let captured: CapturedExtensions | null;
   try {
-    captured = await captureExtensions(innerTx, {
-      mortality: { mortal: false },
-      customSignedExtensions: {
-        AsPgas: {
-          value: asPgasValue,
-          additionalSigned: new Uint8Array(),
+    captured = await captureExtensions(
+      innerTx,
+      {
+        mortality: { mortal: false },
+        customSignedExtensions: {
+          ...NEUTRAL_CUSTOM_EXTENSIONS,
+          [AS_PGAS_IDENTIFIER]: {
+            value: asPgasValue,
+            additionalSigned: new Uint8Array(),
+          },
         },
       },
-    });
+      AS_PGAS_IDENTIFIER,
+    );
   } catch (err: any) {
     throw new PgasClaimError(`extension capture failed: ${err?.message ?? String(err)}`, { kind: "ClientError" });
   }

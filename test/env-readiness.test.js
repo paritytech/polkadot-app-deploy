@@ -15,7 +15,8 @@ import { BOB_H160, S3_OWNED_LABEL } from "../tools/lib/e2e-fixtures.mjs";
 
 const pas = (n) => BigInt(Math.round(n * 1e10));
 const row = (label, role, freePas, extra = {}) => ({
-  label, role, address: `5${label.replace(/\W/g, "")}`.padEnd(48, "x"), free: freePas === null ? null : pas(freePas), ...extra,
+  label, path: label.startsWith("//") ? label : "", role,
+  address: `5${label.replace(/\W/g, "")}`.padEnd(48, "x"), free: freePas === null ? null : pas(freePas), ...extra,
 });
 const rowsAllFunded = () => [
   row("Alice ROOT", "root", 5000),
@@ -65,6 +66,58 @@ describe("verdictFunding", () => {
     assert.equal(v.status, "not-ready");
     assert.match(v.reason, /\/\/e2e-direct/);
     assert.match(v.reason, /1\.0000|1 PAS/);
+  });
+  test("a refillable env names the short derivation paths in refill (#1749)", () => {
+    const rows = rowsAllFunded();
+    rows[2] = row("//e2e-direct", "dotns", 1);
+    rows[3] = row("//e2e-fresh-pool", "dotns", 1);
+    assert.deepEqual(
+      verdictFunding(funding(rows), undefined, true).refill,
+      ["//e2e-direct", "//e2e-fresh-pool"],
+      ">> FAIL: two signers below the floor: refill must name both derivation paths, or select-env tops up the wrong set",
+    );
+  });
+  test("an env that does not self-heal offers no refill, whatever is short (#1749)", () => {
+    const rows = rowsAllFunded();
+    rows[2] = row("//e2e-direct", "dotns", 1);
+    const v = verdictFunding(funding(rows), undefined, false);
+    assert.equal(v.status, "not-ready");
+    assert.equal(
+      v.refill,
+      undefined,
+      ">> FAIL: refillable=false still offered a signer: a mainnet or non-self-healing env would get a PAS transfer from CI",
+    );
+  });
+  test("refillable defaults to false, so a caller that forgets moves no money (#1749)", () => {
+    const rows = rowsAllFunded();
+    rows[2] = row("//e2e-direct", "dotns", 1);
+    assert.equal(
+      verdictFunding(funding(rows)).refill,
+      undefined,
+      ">> FAIL: the refillable default is not fail-safe: omitting it must withhold refill, never offer it",
+    );
+  });
+  test("the funding sources are never offered for top-up: they are what pays (#1749)", () => {
+    const rows = rowsAllFunded();
+    rows[0] = row("Alice ROOT", "root", 2);
+    rows[4] = row("//Alice", "refill", 1);
+    const v = verdictFunding(funding(rows), undefined, true);
+    assert.equal(v.status, "not-ready");
+    assert.equal(
+      v.refill,
+      undefined,
+      ">> FAIL: a root or refill role reached refill: the funding source would be asked to top itself up, which keeps the env short",
+    );
+  });
+  test("summarize carries refill into ENV_READINESS (#1749)", () => {
+    const rows = rowsAllFunded();
+    rows[2] = row("//e2e-direct", "dotns", 1);
+    const s = summarize("paseo-next-v2", { funding: verdictFunding(funding(rows), undefined, true) });
+    assert.deepEqual(
+      s.reasons[0].refill,
+      ["//e2e-direct"],
+      ">> FAIL: refill dropped by summarize: select-env reads it off ENV_READINESS and would have nothing to top up",
+    );
   });
   test("Alice ROOT below the floor -> not-ready", () => {
     const rows = rowsAllFunded();

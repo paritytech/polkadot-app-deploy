@@ -417,6 +417,20 @@ describe("chain-call encoding — all 10 extrinsics + 1 runtime API", { skip: !E
       );
     });
 
+    test("Resources.claim_long_term_storage encodes with a bare SS58 account", async () => {
+      await tryEncode(
+        peopleApi,
+        "Resources",
+        "claim_long_term_storage",
+        {
+          period: 0,
+          counter: 0,
+          account_id: DUMMY_SS58,
+        },
+        chainCtx("people"),
+      );
+    });
+
     after(() => destroyQuietly(peopleClient));
   });
 
@@ -759,6 +773,7 @@ describe("chain-call coverage — completeness guard", () => {
       "Balances.transfer_allow_death",
       "People.set_personal_id_account",
       "Pgas.claim_pgas",
+      "Resources.claim_long_term_storage",
       "Revive.call",
       "Revive.map_account",
       "TransactionStorage.authorize_account",

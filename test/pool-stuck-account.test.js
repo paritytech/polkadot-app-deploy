@@ -334,6 +334,6 @@ test("the queue check runs on a deploy's first provider only, not on every mid-u
   assert.ok(start !== -1 && end !== -1, ">> FAIL: reconnect: selectStorageReconnect markers not found in src/deploy.ts");
   const body = src.slice(start, end);
   assert.match(body, /const pool = firstCallChecksQueue\(\(checkQueue\) => getProvider\(\{ checkQueue \}\)\)/, ">> FAIL: reconnect: pool reconnects must go through firstCallChecksQueue (S8 halt storms would pay 8 s per sample on every reconnect)");
-  assert.match(body, /firstCallChecksQueue\(\(checkQueue\) => getDirectProvider\(options\.mnemonic!, options\.derivationPath, \{ checkQueue \}\)\)/, ">> FAIL: reconnect: direct reconnects must go through firstCallChecksQueue");
+  assert.match(body, /firstCallChecksQueue\(\(checkQueue\) => getDirectProvider\(options\.mnemonic!, options\.derivationPath, \{ checkQueue, longTermStorageClaim \}\)\)/, ">> FAIL: reconnect: direct reconnects must go through firstCallChecksQueue");
   assert.doesNotMatch(body, /return getProvider\(\)/, ">> FAIL: reconnect: a bare getProvider() here would re-run the queue check on every reconnect");
 });

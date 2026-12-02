@@ -279,3 +279,63 @@ describe("formal-ci replay: #1645 item 2 nothing of ours re-runs a night (NoDoub
     assert.ok(r.urls.every((u) => !/rerun|cancel|dispatches/.test(u)), ">> FAIL: #1645 item 2: no state-changing Actions call");
   });
 });
+
+// bulletin #1809/#1810: a recent run's watchdog gave up on a single transient 502
+// from the jobs endpoint and filed "night not accounted" instead of reading
+// the night. Every GitHub API call the watchdog and the nightly-report path
+// make must retry transient 429/5xx and network errors with bounded backoff.
+describe("formal-ci replay: bulletin #1809/#1810 transient GitHub API failures are retried, not filed", () => {
+  test("the watchdog's filing step retries every API call it makes (bounded backoff flags on every curl)", () => {
+    const f = wdFile();
+    const curls = f.run.split("\n").filter((l) => /^\s*curl |\$\(curl /.test(l) || /curl -fsSL/.test(l));
+    assert.ok(curls.length >= 4, ">> FAIL: bulletin #1809: expected the filing step's curl calls (issue POST, label lookup, comment, label create, issue create)");
+    for (const l of f.run.split("\n")) {
+      if (/curl -fsSL/.test(l) && !/^\s*#/.test(l)) {
+        assert.match(l, /--retry \d+/, `>> FAIL: bulletin #1809: a watchdog filing curl has no --retry: ${l.trim()}`);
+        assert.match(l, /--retry-delay \d+/, `>> FAIL: bulletin #1809: a watchdog filing curl has no --retry-delay: ${l.trim()}`);
+        assert.match(l, /--retry-max-time \d+/, `>> FAIL: bulletin #1809: a watchdog filing curl has no --retry-max-time (unbounded backoff): ${l.trim()}`);
+        assert.match(l, /--max-time \d+/, `>> FAIL: bulletin #1809: a watchdog filing curl lost its per-attempt --max-time: ${l.trim()}`);
+      }
+    }
+  });
+
+  test("nightly-report's GitHub API calls all carry bounded retry flags", () => {
+    const e2eText = fs.readFileSync(E2E, "utf8");
+    const report = e2eText.slice(e2eText.indexOf("  nightly-report:"));
+    const curls = report.split("\n").filter((l) => /curl -fsSL/.test(l) && !/^\s*#/.test(l));
+    assert.ok(curls.length >= 10, `>> FAIL: bulletin #1809: expected nightly-report's curl calls, found ${curls.length}`);
+    for (const l of curls) {
+      assert.match(l, /--retry \d+/, `>> FAIL: bulletin #1809: a nightly-report curl has no --retry: ${l.trim()}`);
+      assert.match(l, /--retry-delay \d+/, `>> FAIL: bulletin #1809: a nightly-report curl has no --retry-delay: ${l.trim()}`);
+      assert.match(l, /--retry-max-time \d+/, `>> FAIL: bulletin #1809: a nightly-report curl has no --retry-max-time: ${l.trim()}`);
+      assert.match(l, /--max-time \d+/, `>> FAIL: bulletin #1809: a nightly-report curl lost its per-attempt --max-time: ${l.trim()}`);
+    }
+  });
+
+  test("replay: the filing step survives a transient 502 on the dedup lookup and still files exactly one issue", () => {
+    const f = runStep(wdFile(), {
+      exprs: EXPRS,
+      rules: [
+        // First lookup attempt 502s; curl's --retry re-asks and gets the empty list.
+        { method: "GET", match: `/repos/${REPO}/issues?`, statuses: [502, 200], body: "[]" },
+        { method: "POST", match: `/repos/${REPO}/labels`, status: 201, body: "{}" },
+        { method: "POST", match: `/repos/${REPO}/issues`, status: 201, body: '{"number":7}' },
+      ],
+    });
+    assert.equal(f.status, 0, `>> FAIL: bulletin #1809: a single 502 on the lookup must not fail the filing step: ${f.stderr.split("\n").find((l) => l.trim()) ?? ""}`);
+    const lookups = f.calls.filter((c) => c.method === "GET" && c.url.includes(`/repos/${REPO}/issues?`));
+    assert.equal(lookups.length, 2, ">> FAIL: bulletin #1809: expected the stub to see the 502 and the retry of the dedup lookup");
+    const issues = f.calls.filter((c) => c.method === "POST" && c.url.endsWith(`/repos/${REPO}/issues`));
+    assert.equal(issues.length, 1, ">> FAIL: bulletin #1809: exactly one issue must be filed after the transient 502");
+  });
+
+  test("replay: a 502 on every attempt of the dedup lookup still fails the step loudly (fail closed, bulletin #1651)", () => {
+    const f = runStep(wdFile(), {
+      exprs: EXPRS,
+      rules: [{ method: "GET", match: `/repos/${REPO}/issues?`, status: 502, body: "bad gateway" }],
+    });
+    assert.notEqual(f.status, 0, ">> FAIL: bulletin #1651: a persistently 5xx lookup must fail the step, not silently file a duplicate");
+    const lookups = f.calls.filter((c) => c.method === "GET");
+    assert.ok(lookups.length > 1, ">> FAIL: bulletin #1809: the lookup must have been retried before giving up");
+  });
+});

@@ -3082,12 +3082,15 @@ jobs:
         run: |
           # Fetch up to 200 jobs (two pages) to cover the expanded matrix
           # when healthy_envs has 2+ entries and every scenario fans out.
-          curl -fsSL \
+          # --retry 4 --retry-delay 2 --retry-max-time 60: curl retries
+          # transient 429/5xx and network errors with bounded backoff, so one
+          # 502 from the jobs API does not kill the report (bulletin #1809, #1810).
+          curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100&page=1" \
             > /tmp/jobs-p1.json
-          curl -fsSL \
+          curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100&page=2" \
@@ -3156,7 +3159,7 @@ jobs:
               FROM_LOG=$((FROM_LOG + 1))
               if [ "$LOG_FETCHES" -lt 20 ]; then
                 LOG_FETCHES=$((LOG_FETCHES + 1))
-                SIG=$(curl -fsSL \
+                SIG=$(curl -fsSL --max-time 20 --retry 4 --retry-delay 2 --retry-max-time 60 \
                   -H "Authorization: bearer $GITHUB_TOKEN" \
                   -H "Accept: application/vnd.github+json" \
                   "${{ github.api_url }}/repos/${{ github.repository }}/actions/jobs/${job_id}/logs" 2>/dev/null \
@@ -3443,7 +3446,7 @@ jobs:
           # title this one exports — so letting a transient 5xx kill the
           # step would trade a duplicate issue for no issue at all on a
           # night that had real failures.
-          RUN_CREATED_AT=$(curl -fsSL --max-time 30 \
+          RUN_CREATED_AT=$(curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "$API_URL/repos/$REPO/actions/runs/$GITHUB_RUN_ID" | jq -r '.created_at' || true)
@@ -3638,7 +3641,7 @@ jobs:
           # than matching the rendered title, so a title reword can't break
           # dedup. (has(pull_request) filters out PRs, which the issues
           # endpoint also returns.)
-          EXISTING=$(curl -fsSL --max-time 30 --retry 3 -G \
+          EXISTING=$(curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -G \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             --data-urlencode "labels=$DEDUP_LABEL" \
@@ -3654,7 +3657,7 @@ jobs:
             if [ -s /tmp/fail-signatures.md ]; then
               COMMENT="$COMMENT"$'\n\n'"$(cat /tmp/fail-signatures.md)"
             fi
-            curl -fsSL --max-time 30 \
+            curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 \
               -X POST \
               -H "Authorization: bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
@@ -3669,7 +3672,7 @@ jobs:
             # carries the label. `|| true` tolerates the "already exists"
             # 422 — the label outlives the run, so every attempt after the
             # first on a given key is a 422.
-            curl -fsSL --max-time 30 -o /dev/null \
+            curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -o /dev/null \
               -X POST \
               -H "Authorization: bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
@@ -3681,7 +3684,7 @@ jobs:
             # run day/tier whatever the cause. A blank label means no red leg
             # had a class; the issue then carries the dedup label alone.
             if [ -n "$CAUSE_LABEL" ]; then
-              curl -fsSL --max-time 30 -o /dev/null \
+              curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -o /dev/null \
                 -X POST \
                 -H "Authorization: bearer $GITHUB_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
@@ -3689,7 +3692,7 @@ jobs:
                 -d "$(jq -n --arg name "$CAUSE_LABEL" '{name: $name, color: "fbca04", description: "Dominant cause of a nightly/release failure issue (#1625). Informational; not a dedup key."}')" \
                 || true
             fi
-            curl -fsSL --max-time 30 \
+            curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 \
               -X POST \
               -H "Authorization: bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
@@ -3728,7 +3731,7 @@ jobs:
             echo ""
             echo "- Run: $RUN_URL"
           } > /tmp/env-not-ready-body.md
-          EXISTING=$(curl -fsSL --max-time 30 -G \
+          EXISTING=$(curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -G \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             --data-urlencode "labels=$LABEL" \
@@ -3742,19 +3745,19 @@ jobs:
               exit 0
             fi
             echo "Open issue #$EXISTING is labelled $LABEL; commenting."
-            curl -fsSL --max-time 30 -o /dev/null -X POST \
+            curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -o /dev/null -X POST \
               -H "Authorization: bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "$API_URL/repos/$REPO/issues/$EXISTING/comments" \
               -d "$(jq -n --arg body "$(cat /tmp/env-not-ready-body.md)" '{body: $body}')"
           else
-            curl -fsSL --max-time 30 -o /dev/null -X POST \
+            curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -o /dev/null -X POST \
               -H "Authorization: bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "$API_URL/repos/$REPO/labels" \
               -d "$(jq -n --arg name "$LABEL" '{name: $name, color: "d93f0b", description: "An e2eEligible env is live but failed the readiness check (#1624). One open issue at a time."}')" \
               || true
-            curl -fsSL --max-time 30 -X POST \
+            curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -X POST \
               -H "Authorization: bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "$API_URL/repos/$REPO/issues" \
@@ -3785,7 +3788,7 @@ jobs:
           # Same DEDUP_LABEL query as "Open failure issue" — the two must
           # agree on identity or this step can fail to find what that one
           # filed.
-          EXISTING=$(curl -fsSL --max-time 30 -G \
+          EXISTING=$(curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 -G \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             --data-urlencode "labels=$DEDUP_LABEL" \
@@ -3798,7 +3801,7 @@ jobs:
             exit 0
           fi
           echo "Run is green, annotating #$EXISTING."
-          curl -fsSL --max-time 30 \
+          curl -fsSL --max-time 30 --retry 4 --retry-delay 2 --retry-max-time 60 \
             -X POST \
             -H "Authorization: bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \

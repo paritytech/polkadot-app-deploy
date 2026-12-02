@@ -72,26 +72,26 @@ export interface WebRuntime {
 
 export interface PolkaVmRuntime {
   kind: "polkavm";
-  abiVersion: 1 | 2;
+  abiVersion: number;
   entrypoint: string;
 }
 
 export interface GraphicsRequirement {
-  abiVersion: 1;
+  abiVersion: number;
   profile: "framebuffer" | "tri2d" | "webgpu-raster";
   requiredFeatures: string[];
   requiredLimits?: Record<string, number>;
 }
 
 export interface DeviceInputRequirement {
-  abiVersion: 1;
+  abiVersion: number;
   requiredFeatures: Array<
     "pointer" | "keyboard" | "touch" | "wheel" | "text" | "ime" | "focus"
   >;
 }
 
 export interface AudioRequirement {
-  abiVersion: 1;
+  abiVersion: number;
   requiredFeatures: string[];
 }
 

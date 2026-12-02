@@ -26,14 +26,52 @@ import type {
 export interface ValidationOk<T> {
   ok: true;
   value: T;
+  /** Non-blocking findings. Present only when there is at least one. */
+  warnings?: string[];
 }
 
 export interface ValidationErr {
   ok: false;
   errors: string[];
+  /** Non-blocking findings. Present only when there is at least one. */
+  warnings?: string[];
 }
 
 export type ValidationResult<T> = ValidationOk<T> | ValidationErr;
+
+/**
+ * The `abiVersion` the currently released host accepts, for all four ABI
+ * fields (`runtime`, `graphics`, `deviceInput`, `audio`).
+ *
+ * Informational only. The ABI contracts are owned by polkavm-host-runtime
+ * (ADR 0001, docs/adr/0001-application-runtime-abi-version.md), not by this
+ * repo. We only enforce that each value is a positive integer (the manifest
+ * shape); a different positive integer produces a warning, never an error, so
+ * a host ABI bump needs no polkadot-app-deploy release. A stale value here only
+ * yields a stale warning.
+ */
+export const KNOWN_HOST_ABI_VERSION = 1;
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+/** Shape-check an `abiVersion` (error) and flag unknown-to-us values (warning). */
+function checkAbiVersion(
+  value: unknown,
+  field: string,
+  errors: string[],
+  warnings: string[],
+  note = "",
+): void {
+  if (!isPositiveInteger(value)) {
+    errors.push(`${field} must be a positive integer (got ${JSON.stringify(value)})`);
+  } else if (value !== KNOWN_HOST_ABI_VERSION) {
+    warnings.push(
+      `${field} is ${value}, but the released host accepts ${KNOWN_HOST_ABI_VERSION}; the host may refuse it at launch${note}`,
+    );
+  }
+}
 
 const ICON_FORMATS: readonly IconFormat[] = ["jpeg", "png"];
 const KIND_APP = "app";
@@ -307,14 +345,14 @@ const GPU_LIMIT_CEILINGS: Readonly<Record<string, number>> = {
   maxStorageBuffersPerShaderStage: 8,
 };
 
-function validateGraphicsRequirement(value: unknown, prefix: string): string[] {
+function validateGraphicsRequirement(value: unknown, prefix: string, warnings: string[]): string[] {
   if (!isPlainObject(value)) return [`${prefix}graphics must be an object`];
   const errors = rejectUnknownFields(
     value,
     ["abiVersion", "profile", "requiredFeatures", "requiredLimits"],
     `${prefix}graphics `,
   );
-  if (value.abiVersion !== 1) errors.push(`${prefix}graphics.abiVersion must be 1`);
+  checkAbiVersion(value.abiVersion, `${prefix}graphics.abiVersion`, errors, warnings);
   if (!GRAPHICS_PROFILES.includes(value.profile as (typeof GRAPHICS_PROFILES)[number])) {
     errors.push(`${prefix}graphics.profile must be one of ${GRAPHICS_PROFILES.join(", ")}`);
   }
@@ -345,15 +383,16 @@ function validateOptionalCapability(
   value: unknown,
   allowedFeatures: readonly string[],
   prefix: string,
+  warnings: string[],
 ): string[] {
   if (!isPlainObject(value)) return [`${prefix}must be an object`];
   const errors = rejectUnknownFields(value, ["abiVersion", "requiredFeatures"], prefix);
-  if (value.abiVersion !== 1) errors.push(`${prefix}abiVersion must be 1`);
+  checkAbiVersion(value.abiVersion, `${prefix}abiVersion`, errors, warnings);
   errors.push(...validateRequiredFeatures(value.requiredFeatures, allowedFeatures, prefix));
   return errors;
 }
 
-function validateAppV2(input: Record<string, unknown>, prefix: string): string[] {
+function validateAppV2(input: Record<string, unknown>, prefix: string, warnings: string[]): string[] {
   const runtime = input.runtime;
   if (!isPlainObject(runtime)) return [`${prefix}runtime must be an object`];
 
@@ -380,8 +419,15 @@ function validateAppV2(input: Record<string, unknown>, prefix: string): string[]
     ...rejectUnknownFields(runtime, ["kind", "abiVersion", "entrypoint"], `${prefix}runtime `),
     ...validateRelativeEntrypoint(runtime.entrypoint, ".polkavm", `${prefix}runtime.`),
   ];
-  if (runtime.abiVersion !== 1 && runtime.abiVersion !== 2)
-    errors.push(`${prefix}runtime.abiVersion must be 1 or 2`);
+  // The host owns this contract (polkavm-host-runtime ADR 0001): we check the
+  // shape only and warn, never block, on a value other than the known one.
+  checkAbiVersion(
+    runtime.abiVersion,
+    `${prefix}runtime.abiVersion`,
+    errors,
+    warnings,
+    " (see polkavm-host-runtime ADR 0001)",
+  );
   if (!isPlainObject(input.capabilities)) {
     errors.push(`${prefix}capabilities must be an object`);
     return errors;
@@ -390,19 +436,20 @@ function validateAppV2(input: Record<string, unknown>, prefix: string): string[]
   errors.push(
     ...rejectUnknownFields(capabilities, ["graphics", "deviceInput", "audio"], `${prefix}capabilities `),
   );
-  errors.push(...validateGraphicsRequirement(capabilities.graphics, `${prefix}capabilities.`));
+  errors.push(...validateGraphicsRequirement(capabilities.graphics, `${prefix}capabilities.`, warnings));
   if (capabilities.deviceInput !== undefined) {
     errors.push(
       ...validateOptionalCapability(
         capabilities.deviceInput,
         DEVICE_INPUT_FEATURES,
         `${prefix}capabilities.deviceInput.`,
+        warnings,
       ),
     );
   }
   if (capabilities.audio !== undefined) {
     errors.push(
-      ...validateOptionalCapability(capabilities.audio, [], `${prefix}capabilities.audio.`),
+      ...validateOptionalCapability(capabilities.audio, [], `${prefix}capabilities.audio.`, warnings),
     );
   }
   return errors;
@@ -621,13 +668,14 @@ export function validateRootManifest(input: unknown): ValidationResult<RootManif
 /** Validate an `ExecutableManifest` JSON value (one of `app | widget | funding | worker`). */
 export function validateExecutableManifest(input: unknown): ValidationResult<ExecutableManifest> {
   const errors: string[] = [];
+  const warnings: string[] = [];
   if (!isPlainObject(input)) {
     return { ok: false, errors: ["executable manifest must be an object"] };
   }
   const kind = input.kind;
   const p = "executable manifest ";
   if (kind === KIND_APP && input.$v === 2) {
-    errors.push(...validateAppV2(input, p));
+    errors.push(...validateAppV2(input, p, warnings));
   } else {
     if (input.$v !== 1) errors.push(`executable manifest $v must be 1 (got ${JSON.stringify(input.$v)})`);
     if (!isAppVersion(input.appVersion)) {
@@ -645,12 +693,19 @@ export function validateExecutableManifest(input: unknown): ValidationResult<Exe
       errors.push(`${p}kind must be one of ${EXECUTABLE_KINDS.join(", ")} (got ${JSON.stringify(kind)})`);
     }
   }
-  return errors.length === 0 ? { ok: true, value: input as unknown as ExecutableManifest } : { ok: false, errors };
+  return errors.length === 0
+    ? {
+        ok: true,
+        value: input as unknown as ExecutableManifest,
+        ...(warnings.length > 0 && { warnings }),
+      }
+    : { ok: false, errors, ...(warnings.length > 0 && { warnings }) };
 }
 
 /** Validate a `polkadot-app-deploy.config.ts` default export. */
 export function validateProductConfig(input: unknown): ValidationResult<ProductConfig> {
   const errors: string[] = [];
+  const warnings: string[] = [];
   if (!isPlainObject(input)) {
     return { ok: false, errors: ["product config must be an object (did you forget `export default`?)"] };
   }
@@ -684,17 +739,23 @@ export function validateProductConfig(input: unknown): ValidationResult<ProductC
   } else {
     const seenKinds = new Set<string>();
     input.executables.forEach((exec, index) => {
-      errors.push(...validateExecutableConfig(exec, index));
+      errors.push(...validateExecutableConfig(exec, index, warnings));
       if (isPlainObject(exec) && typeof exec.kind === "string") {
         if (seenKinds.has(exec.kind)) errors.push(`executables[${index}]: duplicate kind '${exec.kind}'`);
         seenKinds.add(exec.kind);
       }
     });
   }
-  return errors.length === 0 ? { ok: true, value: input as unknown as ProductConfig } : { ok: false, errors };
+  return errors.length === 0
+    ? {
+        ok: true,
+        value: input as unknown as ProductConfig,
+        ...(warnings.length > 0 && { warnings }),
+      }
+    : { ok: false, errors, ...(warnings.length > 0 && { warnings }) };
 }
 
-function validateExecutableConfig(input: unknown, index: number): string[] {
+function validateExecutableConfig(input: unknown, index: number, warnings: string[]): string[] {
   const p = `executables[${index}].`;
   if (!isPlainObject(input)) return [`executables[${index}] must be an object`];
   const errors: string[] = [];
@@ -709,6 +770,7 @@ function validateExecutableConfig(input: unknown, index: number): string[] {
       errors.push(`${p}appVersion must be [major, minor, patch] or [major, minor, patch, build]`);
     } else if (hasManifest) {
       const result = validateExecutableManifest(input.manifest);
+      warnings.push(...(result.warnings ?? []).map((w) => `${p}manifest: ${w}`));
       if (!result.ok) {
         errors.push(...result.errors.map((error) => `${p}manifest: ${error}`));
       } else if (result.value.kind !== KIND_APP || result.value.$v !== 2) {

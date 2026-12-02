@@ -48,6 +48,9 @@ export async function loadProductConfig(
       `Invalid product config at ${sourcePath}:\n  - ${result.errors.join("\n  - ")}`,
     );
   }
+  for (const warning of result.warnings ?? []) {
+    console.warn(`   ⚠ ${sourcePath}: ${warning}`);
+  }
   return { config: result.value, sourcePath };
 }
 

@@ -49,6 +49,27 @@ Values must be positive safe integers within the profile ceiling. Unknown limits
 and values above the ceiling are rejected before upload. The host must also check
 that its graphics device can meet the declared minimums.
 
+## ABI versions
+
+Two unrelated numbers are easy to confuse here:
+
+- **Manifest format `$v`** — the shape of the manifest file: root manifest `1`,
+  app executable `2`. "App v2 manifest" refers to this number only.
+- **`abiVersion`** — only for PolkaVM apps (`runtime.kind: "polkavm"`); web apps
+  have no ABI field. It appears in four independent places: `runtime` (the
+  PolkaVM app/host contract) and the `graphics`, `deviceInput` and `audio`
+  capabilities. Each versions on its own; all four are `1` in the released host.
+
+The PolkaVM app ABI is specified by the browser host, not by this repo:
+
+- App ABI spec: <https://github.com/paritytech/polkavm-host-runtime/blob/main/docs/runtime/polkavm-app-abi-v1.md>
+- ADR 0001, "The application runtime ABI stays at version 1": <https://github.com/paritytech/polkavm-host-runtime/blob/main/docs/adr/0001-application-runtime-abi-version.md>
+
+This tool checks only that each `abiVersion` is a positive integer. The host owns
+which values are valid: a value other than the one the released host accepts (`1`
+today) produces a warning, not an error, so a host ABI bump needs no polkadot-app-deploy
+release (bulletin #1403).
+
 ## Trusted products
 
 `trustedProducts` pre-approves cross-product interactions that the Host would otherwise prompt for. Each entry names what another product may do **to this one**, and says nothing about the reverse direction:

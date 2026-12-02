@@ -41,7 +41,7 @@ export function registerFloor(registerStorageDeposit) {
 
 export function evaluateSigner(row, registerFloorPlanck, opts = DEFAULTS) {
   const withMargin = (registerFloorPlanck * BigInt(100 + opts.marginPct)) / 100n;
-  const base = { label: row.label, role: row.role, address: row.address, free: row.free };
+  const base = { label: row.label, path: row.path, role: row.role, address: row.address, free: row.free };
   if (row.free === null || row.free === undefined) {
     return { ...base, free: null, floor: withMargin, verdict: "ERROR", note: `balance read failed: ${row.error ?? "unknown"}` };
   }

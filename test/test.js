@@ -1,4 +1,4 @@
-import { test, describe, after, beforeEach, afterEach } from "node:test";
+import { test, describe, after, beforeEach, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { collectUnitTestFiles } from "../scripts/run-unit-tests.mjs";
 import { probeSignerPopStatus } from "./helpers/probe-pop-status.js";
@@ -2387,7 +2387,7 @@ describe("createSessionSigner (vendored)", () => {
   async function makeStubSession(opts = {}) {
     const { seedToAccount } = await import("@parity/product-sdk-keys");
     const subtreeKey = seedToAccount(DEV_PHRASE, "").publicKey;
-    const captured = { signRaw: [], signPayload: [] };
+    const captured = { signRaw: [], signPayload: [], createTransaction: [] };
     return {
       id: `stub-${Math.random()}`,
       getProductSubtree: async () => ({ isErr: () => false, value: subtreeKey }),
@@ -2398,6 +2398,10 @@ describe("createSessionSigner (vendored)", () => {
       signPayload: async (req) => {
         captured.signPayload.push(req);
         return opts.signPayloadResult ?? { isErr: () => false, value: { signature: "0x" + "aa".repeat(64) } };
+      },
+      createTransaction: async (req) => {
+        captured.createTransaction.push(req);
+        return opts.createTransactionResult ?? { isErr: () => false, value: new Uint8Array(64) };
       },
       captured,
     };
@@ -2441,19 +2445,32 @@ describe("createSessionSigner (vendored)", () => {
       ">> FAIL: session signer: signPayload was called while building a tx, which sends the whole chunk calldata as the method field and Android rejects it as message-too-big");
   });
 
-  test("tx creation is wired to createTransaction, never signPayload", () => {
+  test("tx creation is wired to createTransaction, never signPayload", async () => {
     // The assertion above stops at the metadata decode, which throws before the
-    // signer picks a call, so it cannot see a regression past that point. The
-    // choice belongs to the SDK and a payload this suite can build without real
-    // chain metadata never reaches it, so check the wiring directly.
-    const sdk = fs.readFileSync("node_modules/@parity/product-sdk-terminal/dist/index.js", "utf-8");
-    assert.match(sdk, /session\.createTransaction\(/,
-      ">> FAIL: session signer: the SDK no longer calls session.createTransaction, so tx creation moved to a path this guard does not cover");
-    assert.ok(!/session\.signPayload\b/.test(sdk),
-      ">> FAIL: session signer: the SDK calls session.signPayload again, which sends the whole chunk calldata as the method field and Android rejects it as message-too-big");
-    const vendored = fs.readFileSync("src/auth/vendor/sessionSigner.ts", "utf-8");
-    assert.ok(!/signPayload/.test(vendored),
-      ">> FAIL: session signer: the vendored wrapper references signPayload, which is the message-too-big path the SDK migration removed");
+    // signer picks a call, so it cannot see a regression past that point. Drive
+    // the real signer with real chain metadata (host-papp ships a papi metadata
+    // blob) and a nonce + immortal mortality, which is enough to clear every
+    // enhancer without a chain connection, then assert which session method the
+    // SDK actually reached.
+    const { createSessionSigner } = await import("../dist/auth/vendor/index.js");
+    const session = await makeStubSession();
+    const signer = await createSessionSigner(session, { productId: "test", derivationIndex: 0 }, subtreeOptions);
+    const metadata = fs.readFileSync(
+      "node_modules/@novasamatech/host-papp/.papi/metadata/people_lite.scale",
+    );
+    const payload = {
+      ...fakeTxPayload(),
+      context: { ...fakeTxPayload().context, metadata: "0x" + metadata.toString("hex") },
+    };
+
+    await signer(payload, { nonce: 0, mortality: { mortal: false } }, {}, false);
+
+    assert.strictEqual(session.captured.createTransaction.length, 1,
+      `>> FAIL: session signer: tx creation must reach session.createTransaction exactly once, got ${session.captured.createTransaction.length} calls; tx creation moved off the createTransaction path this guard covers`);
+    assert.strictEqual(session.captured.signPayload.length, 0,
+      ">> FAIL: session signer: the SDK called session.signPayload while building a tx, which sends the whole chunk calldata as the method field and Android rejects it as message-too-big");
+    assert.strictEqual(session.captured.signRaw.length, 0,
+      ">> FAIL: session signer: building a tx must not route through signRaw, that is the raw-bytes path, not transaction creation");
   });
 
   test("signBytes routes through signRaw with Bytes tag", async () => {
@@ -8626,9 +8643,18 @@ describe.skip("sentry dashboards are cross-project (not pinned to bulletin-deplo
 // 21. VERSION export
 // ---------------------------------------------------------------------------
 describe("VERSION", () => {
-  test("matches package.json version", () => {
-    const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8"));
-    assert.strictEqual(VERSION, pkg.version);
+  test("matches the version the built CLI prints for --version", () => {
+    // Behaviour, not source text: the property is "the shipped CLI reports the
+    // package version", and the CLI's own --version output is the observable.
+    const result = spawnSync(process.execPath, [BIN_PATH, "--version"], {
+      encoding: "utf8",
+      env: { ...process.env, PAD_TELEMETRY: "0", PAD_UPDATE_CHECK: "0" },
+      timeout: 15000,
+    });
+    assert.strictEqual(result.status, 0,
+      `>> FAIL: VERSION: polkadot-app-deploy --version must exit 0.\nActual stderr: ${result.stderr}`);
+    assert.strictEqual(result.stdout.trim(), `polkadot-app-deploy v${VERSION}`,
+      `>> FAIL: VERSION: --version output must be the CLI name plus the exported VERSION constant, got ${JSON.stringify(result.stdout)}`);
   });
 
   test("is a valid semver string", () => {
@@ -24481,34 +24507,67 @@ describe("AliasAccounts migration safety — constants and symbol renames (indiv
     );
   });
 
-  // Document the 300s constraint as a test (§3.3)
-  test("§3.3: proof_valid_at comment documents ProofValidityWindow=300s in bind-paid-alias source", async () => {
-    const { readFileSync } = await import("node:fs");
-    const srcPath = new URL("../src/personhood/bind-paid-alias.ts", import.meta.url).pathname;
-    let src;
-    try {
-      src = readFileSync(srcPath, "utf8");
-    } catch {
-      // In CI, src/ may not be present (only dist/). Skip gracefully.
-      return;
-    }
-    assert.ok(src.includes("300"),
-      ">> FAIL: §3.3: bind-paid-alias.ts must contain a comment referencing the 300s ProofValidityWindow for future reader awareness");
-    assert.ok(src.includes("ProofValidityWindow") || src.includes("proof_valid_at"),
-      ">> FAIL: §3.3: bind-paid-alias.ts must reference proof_valid_at or ProofValidityWindow near the timestamp read");
+  // §3.3 is a freshness rule, not just documentation: proof_valid_at must be
+  // read from the chain on every attempt, because the chain rejects a proof
+  // older than ProofValidityWindow (300s). Assert that behaviour directly by
+  // moving Timestamp.Now between calls and watching the submitted arg follow.
+  test("§3.3: bind reads proof_valid_at fresh from Timestamp.Now on every call (never cached across the 300s window)", async () => {
+    const { ahUnsafeApi, peopleUnsafeApi, capturedTxArgs } = buildPaidAliasApis();
+    let nowMs = 1_748_600_000_000n;
+    ahUnsafeApi.query.Timestamp.Now.getValue = async () => nowMs;
+    const ctx = hexToBytes(MOCK_CONTEXT_HEX);
+    const ringProof = async () => ({ proof: MOCK_PROOF_BYTES, alias: new Uint8Array(32).fill(0x77) });
+    const run = () => bindPaidAliasToAccount({
+      peopleUnsafeApi, ahUnsafeApi, account: MOCK_ALICE, memberKey: MOCK_MEMBER_KEY,
+      contextBytes: ctx, signCall: makeSigner(), buildRingProof: ringProof,
+    });
+
+    await run();
+    nowMs = 1_748_600_123_000n;
+    await run();
+
+    assert.equal(capturedTxArgs.length, 2, ">> FAIL: §3.3 bind: expected two submissions");
+    assert.equal(capturedTxArgs[0].proof_valid_at, 1_748_600_000n,
+      ">> FAIL: §3.3 bind: the first proof_valid_at must be the first Timestamp.Now read in seconds");
+    assert.equal(capturedTxArgs[1].proof_valid_at, 1_748_600_123n,
+      ">> FAIL: §3.3 bind: the second proof_valid_at must track the NEW Timestamp.Now — a cached value would go stale past ProofValidityWindow (300s) and the chain would reject it");
   });
 
-  test("§3.3: proof_valid_at comment documents ProofValidityWindow=300s in reprove.ts source", async () => {
-    const { readFileSync } = await import("node:fs");
-    const srcPath = new URL("../src/personhood/reprove.ts", import.meta.url).pathname;
-    let src;
-    try {
-      src = readFileSync(srcPath, "utf8");
-    } catch {
-      return;
-    }
-    assert.ok(src.includes("300"),
-      ">> FAIL: §3.3: reprove.ts must contain a comment referencing the 300s ProofValidityWindow");
+  test("§3.3: reprove reads proof_valid_at fresh from Timestamp.Now on every call (never cached across the 300s window)", async () => {
+    const { ahUnsafeApi, peopleUnsafeApi } = buildReproveApis();
+    const captured = [];
+    ahUnsafeApi.tx.AliasAccounts.reprove_alias_account = (args) => {
+      captured.push(args);
+      return {
+        createSubmitAndWatch: () => ({
+          subscribe: ({ next }) => {
+            Promise.resolve().then(() => {
+              next({ type: "broadcasted" });
+              next({ type: "inBestBlock", ok: true, block: { hash: "0xdeadbeef" } });
+              next({ type: "finalized", ok: true, block: { hash: "0xdeadbeef" } });
+            });
+            return { unsubscribe: () => {} };
+          },
+        }),
+      };
+    };
+    let nowMs = 1_748_600_000_000n;
+    ahUnsafeApi.query.Timestamp.Now.getValue = async () => nowMs;
+    const run = () => reproveAliasToAccount({
+      peopleUnsafeApi, ahUnsafeApi, account: MOCK_ALICE, memberKey: MOCK_MEMBER_KEY,
+      signCall: makeSigner(),
+      buildRingProof: async () => ({ proof: MOCK_PROOF_BYTES, alias: hexToBytes(MOCK_ALIAS_HEX) }),
+    });
+
+    await run();
+    nowMs = 1_748_600_123_000n;
+    await run();
+
+    assert.equal(captured.length, 2, ">> FAIL: §3.3 reprove: expected two submissions");
+    assert.equal(captured[0].proof_valid_at, 1_748_600_000n,
+      ">> FAIL: §3.3 reprove: the first proof_valid_at must be the first Timestamp.Now read in seconds");
+    assert.equal(captured[1].proof_valid_at, 1_748_600_123n,
+      ">> FAIL: §3.3 reprove: the second proof_valid_at must track the NEW Timestamp.Now — a cached value would go stale past ProofValidityWindow (300s) and the chain would reject it");
   });
 });
 
@@ -24969,37 +25028,86 @@ describe("chain prerequisite probes (§6)", () => {
     });
   });
 
-  // Integration: structural check that runBootstrap calls prereqs BEFORE deploy
-  // steps. A full runtime integration test would need to construct the entire
-  // probeBootstrapState chain-read API surface — which is exhaustively covered
-  // by the existing buildBootstrapTestApis builder elsewhere in this file. The
-  // source-grep below is cheaper and tighter against the actual invariant.
-  describe("runBootstrap: structural ordering — probes precede deploy steps", () => {
-    test("bootstrap.ts source calls runChainPrereqProbes BEFORE bindPersonalIdToAccount / claimPgas / bindPaidAliasToAccount", () => {
-      const srcPath = new URL("../src/personhood/bootstrap.ts", import.meta.url);
-      const src = fs.readFileSync(srcPath, "utf8");
-      const probeIdx = src.indexOf("runChainPrereqProbes(ahUnsafeApi");
-      assert.ok(probeIdx >= 0,
-        ">> FAIL: runChainPrereqProbes call site not found in bootstrap.ts (§6 wiring missing)");
-      for (const fn of ["bindPersonalIdToAccount", "claimPgas", "bindPaidAliasToAccount"]) {
-        const callIdx = src.indexOf(`${fn}(`);
-        if (callIdx < 0) continue; // skip if the function isn't called from runBootstrap
-        assert.ok(probeIdx < callIdx,
-          `>> FAIL: §6 wiring: runChainPrereqProbes must be called before ${fn} in bootstrap.ts (probe at ${probeIdx}, ${fn} at ${callIdx})`);
+  // runBootstrap's ordering is observable through its _testApis seam: every
+  // injectable step is recorded in call order, so "probes precede the deploy
+  // steps" and "a completed bootstrap skips the probes" are both asserted by
+  // running the real orchestrator rather than by reading its text.
+  describe("runBootstrap: ordering — probes precede deploy steps", () => {
+    /**
+     * Records the order in which runBootstrap invokes its injected steps, and
+     * supplies chain reads that put the account at a chosen bootstrap state.
+     */
+    function recordingApis({ personalIdBound = false, aliasBound = false } = {}) {
+      const order = [];
+      const step = (name) => async () => { order.push(name); };
+      const peopleUnsafeApi = {
+        query: {
+          Members: { Members: { getValue: async () => ({ type: "Included" }) } },
+          People: {
+            Keys: { getValue: async () => 42n },
+            AccountToPersonalId: { getValue: async () => (personalIdBound ? 1n : undefined) },
+          },
+        },
+      };
+      const ahUnsafeApi = {
+        query: {
+          Assets: { Account: { getValue: async () => ({ balance: 1_000_000n }) } },
+          AliasAccounts: {
+            AliasFee: { getValue: async () => 100n },
+            AccountToAlias: {
+              getValue: async () => (aliasBound ? { revision: 1, ca: { context: MOCK_CONTEXT_HEX } } : undefined),
+            },
+          },
+        },
+      };
+      const noop = { destroy: () => {} };
+      return {
+        order,
+        testApis: {
+          ahUnsafeApi,
+          peopleUnsafeApi,
+          ahClient: noop,
+          peopleClient: noop,
+          bindPersonalIdToAccount: step("bind-personal-id"),
+          claimPgas: step("claim-pgas"),
+          bindPaidAliasToAccount: step("bind-paid-alias"),
+          runChainPrereqProbes: step("probes"),
+        },
+      };
+    }
+
+    test("runChainPrereqProbes runs BEFORE bindPersonalIdToAccount / claimPgas / bindPaidAliasToAccount", async () => {
+      const { order, testApis } = recordingApis();
+      await runBootstrap({
+        mnemonic: "bottom drive obey lake curtain smoke basket hold race lonely fit walk",
+        requireRecognized: false,
+        _testApis: testApis,
+      });
+
+      assert.strictEqual(order[0], "probes",
+        `>> FAIL: §6 wiring: runChainPrereqProbes must run first, before any deploy step — observed order ${JSON.stringify(order)}`);
+      for (const fn of ["bind-personal-id", "claim-pgas", "bind-paid-alias"]) {
+        const idx = order.indexOf(fn);
+        if (idx < 0) continue; // this run's state never needed that step
+        assert.ok(order.indexOf("probes") < idx,
+          `>> FAIL: §6 wiring: runChainPrereqProbes must be called before ${fn} — observed order ${JSON.stringify(order)}`);
       }
     });
 
-    test("bootstrap.ts gates the probe call on nextBootstrapAction !== null (no-op skip path)", () => {
-      const srcPath = new URL("../src/personhood/bootstrap.ts", import.meta.url);
-      const src = fs.readFileSync(srcPath, "utf8");
-      // The probe-call block should be inside an `if (nextBootstrapAction(...)` gate.
-      const probeIdx = src.indexOf("runChainPrereqProbes(ahUnsafeApi");
-      assert.ok(probeIdx >= 0, ">> FAIL: probe call site missing");
-      const ctx = src.slice(Math.max(0, probeIdx - 400), probeIdx);
-      assert.match(ctx, /nextBootstrapAction\s*\(.*\)\s*!==\s*null/,
-        ">> FAIL: §6 no-op skip: probe call must be guarded by 'nextBootstrapAction(...) !== null' so completed bootstraps skip probes");
-    });
+    test("a completed bootstrap skips the probes (nextBootstrapAction === null)", async () => {
+      // All three steps already done → nextBootstrapAction returns null and the
+      // orchestrator must not pay the probe RPCs.
+      const { order, testApis } = recordingApis({ personalIdBound: true, aliasBound: true });
 
+      await runBootstrap({
+        mnemonic: "bottom drive obey lake curtain smoke basket hold race lonely fit walk",
+        requireRecognized: false,
+        _testApis: testApis,
+      });
+
+      assert.deepEqual(order, [],
+        `>> FAIL: §6 no-op skip: a completed bootstrap must skip the probes and every deploy step — observed ${JSON.stringify(order)}`);
+    });
   });
 });
 
@@ -26266,15 +26374,58 @@ describe("human-first phone signing", () => {
       "owned-name plan must be [Link content] >> FAIL: human-first phone signing: wrong step plan for owned-name");
   });
 
-  test("core src/dotns.ts and src/deploy.ts contain no readline or process.stdin reference", () => {
+  test("core (dotns.ts, deploy.ts) never creates a readline interface (poisoned createInterface + source guards)", async () => {
+    // Human-first phone signing: the core library must never prompt. The gate
+    // belongs to the CLI (bin/polkadot-app-deploy); core only calls the hook it is
+    // given. Assert that by poisoning readline.createInterface and then driving
+    // the real phone gate: a prompt would throw out of the poisoned call.
+    const { createRequire } = await import("node:module");
+    const require = createRequire(import.meta.url);
+    const readline = require("node:readline");
+    const original = readline.createInterface;
+    let created = 0;
+    readline.createInterface = () => {
+      created++;
+      throw new Error("CORE CREATED A READLINE INTERFACE");
+    };
+    try {
+      // Transfer mode: the gate must be a no-op and must not prompt.
+      const transfer = new DotNS();
+      transfer._usesExternalSigner = true;
+      transfer._isPhoneSigner = false;
+      transfer._phoneSignatureTotal = 1;
+      transfer._phoneSignatureAttempts = new Map();
+      await transfer._awaitPhoneReady("Commitment");
+
+      // Genuine phone signer: the injected hook fires, core itself never prompts.
+      const phone = new DotNS();
+      phone._usesExternalSigner = true;
+      phone._isPhoneSigner = true;
+      phone._phoneSignatureTotal = 1;
+      phone._phoneSignatureAttempts = new Map();
+      let gateCalls = 0;
+      phone._confirmPhoneReady = async () => { gateCalls++; };
+      await phone._awaitPhoneReady("Link content");
+
+      assert.strictEqual(gateCalls, 1,
+        ">> FAIL: human-first phone signing: the phone gate must fire exactly once for a phone signer; the core module never prompted, so the hook is the only gate");
+    } finally {
+      readline.createInterface = original;
+    }
+    assert.strictEqual(created, 0,
+      ">> FAIL: human-first phone signing: core (dotns.ts/deploy.ts) created a readline interface; prompting belongs to the CLI, not the library");
+
+    // Source guards, kept beside the behaviour check: the property is "the core
+    // modules must not import or call readline / touch process.stdin", a
+    // negative import/usage ban that no runtime call can observe (the poisoned
+    // call above only covers the _awaitPhoneReady path, and deploy() cannot be
+    // driven offline), so the text check stays, with this reason.
     const dotnsSource = fs.readFileSync("src/dotns.ts", "utf8");
     const deploySource = fs.readFileSync("src/deploy.ts", "utf8");
-    // Allow process.stdin.isTTY in dotns.ts (used for fail-fast TTY detection, not stdin blocking).
-    // Disallow any readline import or direct process.stdin usage.
     assert.doesNotMatch(dotnsSource, /^import.*readline/m,
       "src/dotns.ts must not import readline >> FAIL: human-first phone signing: readline import found in dotns.ts");
-    // Check for real usage (import + createInterface call), not the bare word —
-    // an explanatory comment may legitimately mention "readline".
+    assert.doesNotMatch(dotnsSource, /\breadline\.createInterface\b/,
+      "src/dotns.ts must not call readline.createInterface >> FAIL: human-first phone signing: readline usage found in dotns.ts");
     assert.doesNotMatch(deploySource, /^import.*readline/m,
       "src/deploy.ts must not import readline >> FAIL: human-first phone signing: readline import found in deploy.ts");
     assert.doesNotMatch(deploySource, /\breadline\.createInterface\b/,
@@ -26334,15 +26485,74 @@ describe("human-first phone signing", () => {
       `onPhoneSigningRequired must fire once for a phone signer — got ${onPhoneSigningRequiredCalls} >> FAIL: #50 transfer-mode phone gate: onPhoneSigningRequired not fired for phone signer`);
   });
 
-  test("deploy.ts passes phoneSigner=true to ownerDotns.connect and phoneSigner=phoneSignerActive to dotns.connect", () => {
-    // Structural guard: deploy.ts must wire the explicit phoneSigner flag at both
-    // DotNS connect call sites so the gate state is driven by isPhoneSignerActive,
-    // not the transfer-mode-conflating _usesExternalSigner. Fixes #50.
+  test("deploy.ts passes phoneSigner=true to ownerDotns.connect and phoneSigner=phoneSignerActive to dotns.connect", async () => {
+    // Behaviour, not source text: the property is "the gate state a DotNS
+    // connection ends up with is driven by isPhoneSignerActive, not the
+    // transfer-mode-conflating _usesExternalSigner" (#50). Two halves:
+    //  (a) isPhoneSignerActive, the exact predicate deploy.ts feeds the
+    //      phoneSigner option with, distinguishes phone from transfer/local.
+    //  (b) DotNS.connect applies options.phoneSigner to _isPhoneSigner, which
+    //      _awaitPhoneReady gates on (asserted by the tests above), so the
+    //      flag really reaches the gate. connect() is driven against a fake
+    //      chain that reports the stack's own genesis hash, so it passes the
+    //      genesis check and fails later at the unreachable ReviveApi.address
+    //      read, after the phoneSigner option has been applied.
+    // Wiring guard, kept as a source check beside the behaviour checks below: both
+    // connect call sites sit past a live Bulletin upload and AssetHub preflight, so
+    // deploy() cannot reach them offline. The behaviour checks prove what the flag
+    // does; only this proves deploy.ts passes it.
     const deploySource = fs.readFileSync("src/deploy.ts", "utf8");
     assert.match(deploySource, /phoneSigner:\s*true/,
-      "deploy.ts must pass phoneSigner: true to ownerDotns.connect >> FAIL: #50 transfer-mode phone gate: phoneSigner:true missing from ownerDotns.connect");
+      ">> FAIL: #50 transfer-mode phone gate: phoneSigner:true missing from ownerDotns.connect");
     assert.match(deploySource, /phoneSigner:\s*phoneSignerActive/,
-      "deploy.ts must pass phoneSigner: phoneSignerActive to dotns.connect >> FAIL: #50 transfer-mode phone gate: phoneSigner:phoneSignerActive missing from dotns.connect");
+      ">> FAIL: #50 transfer-mode phone gate: phoneSigner:phoneSignerActive missing from dotns.connect");
+
+    assert.strictEqual(isPhoneSignerActive({ signer: { mock: true }, signerAddress: "5Signer" }), true,
+      ">> FAIL: #50: a phone signer (signer + signerAddress, no transferTo/localSigner) must be phone-active");
+    assert.strictEqual(isPhoneSignerActive({ signer: { mock: true }, signerAddress: "5Worker", transferTo: "0xbe74" }), false,
+      ">> FAIL: #50: transfer mode (transferTo set) must NOT be phone-active, the local worker signs in-process");
+    assert.strictEqual(isPhoneSignerActive({ signer: { mock: true }, signerAddress: "5Local", localSigner: true }), false,
+      ">> FAIL: #50: a localSigner must NOT be phone-active");
+
+    const shipped = readShippedStack("preview");
+    const fake = await startFakeChain(shipped.chains.AssetHub.genesisHash);
+    // connect() takes the network from a stack object, not a stack source, so
+    // pass the stack's values directly.
+    const base = {
+      contracts: shipped.contracts,
+      tld: shipped.tld,
+      network: shipped.network,
+      assetHubEndpoints: [fake.url],
+      environmentId: shipped.id,
+      autoAccountMapping: false,
+      signer: async () => ({}),
+      signerAddress: "5Signer",
+    };
+    try {
+      // A valid H160 signerAddress makes getEvmAddress return it without a
+      // chain read; nativeToEthRatio short-circuits the constants read; and
+      // the fake chain answers the genesis check, so connect() runs past the
+      // phoneSigner assignment and fails only at the first dry-run: the
+      // cleanest offline way to observe the applied state.
+      const H160 = "0x1111111111111111111111111111111111111111";
+      const phone = new DotNS();
+      const phoneConnect = rejectAfterTimeout(phone.connect({ ...base, signerAddress: H160, phoneSigner: true, nativeToEthRatio: 1n }), 10_000,
+        ">> FAIL: #50: connect with phoneSigner:true did not reach the chain reads");
+      await assert.rejects(() => phoneConnect, () => true);
+      assert.strictEqual(phone._isPhoneSigner, true,
+        ">> FAIL: #50: DotNS.connect must apply phoneSigner:true to _isPhoneSigner (the owner-path connect passes true)");
+      phone.disconnect();
+
+      const transfer = new DotNS();
+      const transferConnect = rejectAfterTimeout(transfer.connect({ ...base, signerAddress: H160, phoneSigner: false, nativeToEthRatio: 1n }), 10_000,
+        ">> FAIL: #50: connect with phoneSigner:false did not reach the chain reads");
+      await assert.rejects(() => transferConnect, () => true);
+      assert.strictEqual(transfer._isPhoneSigner, false,
+        ">> FAIL: #50: DotNS.connect must apply phoneSigner:false to _isPhoneSigner (the transfer-mode connect passes phoneSignerActive, false here)");
+      transfer.disconnect();
+    } finally {
+      await fake.close();
+    }
   });
 });
 
@@ -26972,7 +27182,7 @@ describe("GRANDPA finality re-upload loop has connection-error recovery (#946)",
 //   chooseSignerInput Layer-3 isolation   → no session + no --suri → "pool" (no adapter)
 // ---------------------------------------------------------------------------
 import { resolveStorageSigner } from "../dist/deploy-actors.js";
-import { chooseSignerInput, formatStorageSignerLine, formatTransferModeDotnsLine, formatTransferModeStorageSignerLine, describeSlotFallbackReason, resolveEffectiveMnemonic, mnemonicConflictNotice, shouldPublishManifest, nonInteractivePhoneConfirmationError, pickPostDeployBannerText, resolveProductSigner, isPoolFallbackAllowed, assertPoolFallbackAllowed } from "../dist/deploy.js";
+import { chooseSignerInput, formatStorageSignerLine, formatTransferModeDotnsLine, formatTransferModeStorageSignerLine, describeSlotFallbackReason, resolveEffectiveMnemonic, mnemonicConflictNotice, shouldPublishManifest, nonInteractivePhoneConfirmationError, pickPostDeployBannerText, resolveProductSigner, isPoolFallbackAllowed, assertPoolFallbackAllowed, isPhoneSignerActive } from "../dist/deploy.js";
 import { deriveProductSigner } from "../dist/product-account.js";
 import { BulletinSlotAuthError as BulletinSlotAuthErrorForReasonTest } from "../dist/storage-signer.js";
 
